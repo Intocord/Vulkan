@@ -1233,6 +1233,8 @@ typedef enum VkStructureType {
 #ifdef VK_ENABLE_BETA_EXTENSIONS
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_METERING_FEATURES_NV = 1000613001,
 #endif
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LEGACY_DMA_BUF_DRM_FORMAT_MODIFIER_QUERY_FEATURES_MESA = 1000619000,
+    VK_STRUCTURE_TYPE_MEMORY_FD_LEGACY_DMA_BUF_DRM_FORMAT_MODIFIER_PROPERTIES_MESA = 1000619001,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VARIABLE_POINTER_FEATURES = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VARIABLE_POINTERS_FEATURES,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETER_FEATURES = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES,
   // VK_STRUCTURE_TYPE_DEBUG_REPORT_CREATE_INFO_EXT is a deprecated alias
@@ -21369,6 +21371,24 @@ typedef struct VkPhysicalDevicePresentMeteringFeaturesNV {
     void*              pNext;
     VkBool32           presentMetering;
 } VkPhysicalDevicePresentMeteringFeaturesNV;
+
+
+
+// VK_MESA_legacy_dma_buf_drm_format_modifier_query is a preprocessor guard. Do not pass it to API calls.
+#define VK_MESA_legacy_dma_buf_drm_format_modifier_query 1
+#define VK_MESA_LEGACY_DMA_BUF_DRM_FORMAT_MODIFIER_QUERY_SPEC_VERSION 0
+#define VK_MESA_LEGACY_DMA_BUF_DRM_FORMAT_MODIFIER_QUERY_EXTENSION_NAME "VK_MESA_legacy_dma_buf_drm_format_modifier_query"
+typedef struct VkPhysicalDeviceLegacyDmaBufDrmFormatModifierQueryFeaturesMESA {
+    VkStructureType    sType;
+    void*              pNext;
+    VkBool32           legacyDmaBufDrmFormatModifierQuery;
+} VkPhysicalDeviceLegacyDmaBufDrmFormatModifierQueryFeaturesMESA;
+
+typedef struct VkMemoryFdLegacyDmaBufDrmFormatModifierPropertiesMESA {
+    VkStructureType    sType;
+    void*              pNext;
+    uint64_t           drmFormatModifier;
+} VkMemoryFdLegacyDmaBufDrmFormatModifierPropertiesMESA;
 
 
 
