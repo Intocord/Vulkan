@@ -21,6 +21,7 @@ mod opt_lop;
 mod opt_out;
 mod opt_prmt;
 mod opt_uniform_instrs;
+mod parser;
 mod qmd;
 mod repair_ssa;
 mod sm50;
@@ -35,3 +36,6 @@ mod hw_tests;
 
 #[cfg(test)]
 mod hw_runner;
+
+#[cfg(test)]
+mod shader_tests;
