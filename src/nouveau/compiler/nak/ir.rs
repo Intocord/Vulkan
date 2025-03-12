@@ -7,10 +7,13 @@ extern crate nak_ir_proc;
 use bitview::{BitMutView, BitView};
 use nak_bindings::*;
 
+use crate::api::{GetDebugFlags, DEBUG};
 pub use crate::builder::{Builder, InstrBuilder, SSABuilder, SSAInstrBuilder};
 use crate::legalize::LegalizeBuilder;
+
+#[cfg(test)]
 use crate::parser::{
-    delimited, eoi, fuzzy_tag, line_comment, many_terminated, newl, one_of,
+    delimited, eoi, fuzzy_tag, line_comment, many_terminated, one_of,
     parse_within, preceded, preceded_unique, separated_list_terminated, tag,
     take_while, take_while1, terminated, whitespace, wsnewl, ErrorKind,
     OptionalPermutation, PResult, ParseAndExt, ParseError, ParseOrExt, Parser,
@@ -22,7 +25,6 @@ use compiler::cfg::CFG;
 use compiler::smallvec::SmallVec;
 use nak_ir_proc::*;
 use std::cmp::{max, min};
-use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fmt::Write;
 use std::iter::Zip;
@@ -40,6 +42,7 @@ impl fmt::Display for Label {
     }
 }
 
+#[cfg(test)]
 impl WithDefaultParser for Label {
     fn parse(input: &str) -> PResult<'_, Self> {
         preceded(tag("L"), u32::parse)
@@ -176,6 +179,7 @@ impl RegFile {
         }
     }
 
+    #[cfg(test)]
     fn parse_prefix(input: &str) -> PResult<'_, Self> {
         (
             tag("r").map(|_| RegFile::GPR),
@@ -187,6 +191,7 @@ impl RegFile {
             tag("m").map(|_| RegFile::Mem),
         )
             .or()
+            .map_err(|_| "No matching register prefix")
             .parse(input)
     }
 }
@@ -441,6 +446,7 @@ impl fmt::Display for SSAValue {
     }
 }
 
+#[cfg(test)]
 impl WithDefaultParser for SSAValue {
     fn parse(input: &str) -> PResult<'_, Self> {
         tag("%")
@@ -611,6 +617,7 @@ impl fmt::Display for SSARef {
     }
 }
 
+#[cfg(test)]
 impl WithDefaultParser for SSARef {
     fn parse(input: &str) -> PResult<'_, Self> {
         let single = SSAValue::parse.map(|x| x.into());
@@ -620,9 +627,10 @@ impl WithDefaultParser for SSARef {
                 SSAValue::parse,
                 whitespace,
                 tag("}").ws(),
-            ),
+            )
+            .mark_unrecoverable(),
         )
-        .and_then(|x| {
+        .and_then_unrecoverable(|x| {
             SSARef::try_from(x.as_slice())
                 .map_err(|_| "SSA reference must have 1 to 4 components".into())
         });
@@ -640,6 +648,7 @@ impl SSAValueAllocator {
         SSAValueAllocator { count: 0 }
     }
 
+    #[cfg(test)]
     pub fn from_max_id(count: u32) -> SSAValueAllocator {
         SSAValueAllocator { count }
     }
@@ -734,6 +743,7 @@ impl fmt::Display for RegRef {
     }
 }
 
+#[cfg(test)]
 impl WithDefaultParser for RegRef {
     fn parse(input: &str) -> PResult<'_, Self> {
         (
@@ -806,6 +816,7 @@ impl Dst {
         .iter_mut()
     }
 
+    #[cfg(test)]
     pub fn is_predicate(&self) -> bool {
         match self {
             Dst::None => false,
@@ -814,6 +825,7 @@ impl Dst {
         }
     }
 
+    #[cfg(test)]
     pub fn is_gpr(&self) -> bool {
         match self {
             Dst::None => false,
@@ -822,6 +834,7 @@ impl Dst {
         }
     }
 
+    #[cfg(test)]
     pub fn supports_type(&self, dst_type: &DstType) -> bool {
         if *dst_type == DstType::Vec {
             return true;
@@ -849,6 +862,7 @@ impl Dst {
         }
     }
 
+    #[cfg(test)]
     pub fn parse_list<'a>(input: &'a str) -> PResult<'a, Vec<Dst>> {
         let parser = (
             many_terminated(preceded(whitespace, Dst::parse), tag("=").ws()),
@@ -859,6 +873,12 @@ impl Dst {
         parser.parse(input)
     }
 
+    /// Validates the parsed dst-list to be compliant to a DstType slice.
+    ///
+    /// This could be done while parsing, so why isn't it?
+    /// By splitting dst validation we can only do it after opcode matching,
+    /// thus we can offer better errors since this will be an unrecoverable error.
+    #[cfg(test)]
     pub fn validate_parsed<const N: usize>(
         dsts: Vec<Dst>,
         expected: &[DstType; N],
@@ -920,6 +940,7 @@ impl fmt::Display for CBuf {
     }
 }
 
+#[cfg(test)]
 impl WithDefaultParser for CBuf {
     fn parse(input: &str) -> PResult<'_, Self> {
         delimited(tag("c["), u8::parse, tag("]"))
@@ -956,6 +977,7 @@ impl fmt::Display for CBufRef {
     }
 }
 
+#[cfg(test)]
 impl WithDefaultParser for CBufRef {
     fn parse(input: &str) -> PResult<'_, Self> {
         CBuf::parse
@@ -1148,6 +1170,7 @@ impl fmt::Display for SrcRef {
     }
 }
 
+#[cfg(test)]
 impl WithDefaultParser for SrcRef {
     fn parse(input: &str) -> PResult<'_, Self> {
         (
@@ -1572,6 +1595,7 @@ impl Src {
         }
     }
 
+    #[cfg(test)]
     pub fn parse<'a>(ty: SrcType) -> impl Fn(&'a str) -> PResult<'a, Self> {
         let inner = || {
             SrcRef::parse
@@ -1962,6 +1986,7 @@ impl fmt::Display for FmtAddr {
     }
 }
 
+#[cfg(test)]
 impl WithDefaultParser for FmtAddr {
     fn parse(input: &str) -> PResult<'_, Self> {
         let inner = Src::parse(SrcType::GPR).opt().and(i64::parse.opt());
@@ -2204,6 +2229,7 @@ impl fmt::Display for LogicOp3 {
     }
 }
 
+#[cfg(test)]
 impl WithDefaultParser for LogicOp3 {
     fn parse(input: &str) -> PResult<'_, Self> {
         delimited(tag("LUT["), u8::parse, tag("]"))
@@ -2276,6 +2302,7 @@ impl fmt::Display for TexRef {
     }
 }
 
+#[cfg(test)]
 impl WithDefaultParser for TexRef {
     fn parse(input: &str) -> PResult<'_, Self> {
         (
@@ -2560,6 +2587,7 @@ impl fmt::Display for MemAccess {
     }
 }
 
+#[cfg(test)]
 impl WithDefaultParser for MemAccess {
     fn parse(input: &str) -> PResult<'_, Self> {
         (
@@ -3616,6 +3644,7 @@ impl DisplayOp for OpLea {
     }
 }
 
+#[cfg(test)]
 impl WithDefaultParser for OpLea {
     fn parse(input: &str) -> PResult<'_, Self> {
         let dsts = Dst::parse_list;
@@ -3753,6 +3782,7 @@ impl DisplayOp for OpLeaX {
     }
 }
 
+#[cfg(test)]
 impl WithDefaultParser for OpLeaX {
     fn parse(input: &str) -> PResult<'_, Self> {
         let dsts = Dst::parse_list;
@@ -4470,6 +4500,7 @@ impl DisplayOp for OpPLop3 {
     }
 }
 
+#[cfg(test)]
 impl WithDefaultParser for OpPLop3 {
     fn parse(input: &str) -> PResult<'_, Self> {
         let dst = terminated(
@@ -4572,7 +4603,7 @@ pub struct OpTex {
     pub offset: bool,
     #[modifier(".dc")]
     pub z_cmpr: bool,
-    #[modifier]
+    #[modifier(def = MemEvictionPriority::Normal)]
     pub mem_eviction_priority: MemEvictionPriority,
     #[modifier]
     pub nodep: bool,
@@ -4603,7 +4634,7 @@ pub struct OpTld {
     pub offset: bool,
     #[modifier(".ms")]
     pub is_ms: bool,
-    #[modifier]
+    #[modifier(def = MemEvictionPriority::Normal)]
     pub mem_eviction_priority: MemEvictionPriority,
     #[modifier]
     pub nodep: bool,
@@ -4636,7 +4667,7 @@ pub struct OpTld4 {
     pub offset_mode: Tld4OffsetMode,
     #[modifier(".dc")]
     pub z_cmpr: bool,
-    #[modifier]
+    #[modifier(def = MemEvictionPriority::Normal)]
     pub mem_eviction_priority: MemEvictionPriority,
     #[modifier]
     pub nodep: bool,
@@ -4685,7 +4716,7 @@ pub struct OpTxd {
     pub dim: TexDim,
     #[modifier(".aoffi")]
     pub offset: bool,
-    #[modifier]
+    #[modifier(def = MemEvictionPriority::Normal)]
     pub mem_eviction_priority: MemEvictionPriority,
     #[modifier]
     pub nodep: bool,
@@ -4727,7 +4758,7 @@ pub struct OpSuLd {
     pub image_dim: ImageDim,
     #[modifier]
     pub mem_order: MemOrder,
-    #[modifier]
+    #[modifier(def = MemEvictionPriority::Normal)]
     pub mem_eviction_priority: MemEvictionPriority,
 
     #[src_type(SSA)]
@@ -4749,7 +4780,7 @@ pub struct OpSuSt {
     pub image_dim: ImageDim,
     #[modifier]
     pub mem_order: MemOrder,
-    #[modifier]
+    #[modifier(def = MemEvictionPriority::Normal)]
     pub mem_eviction_priority: MemEvictionPriority,
 
     #[src_type(SSA)]
@@ -4784,7 +4815,7 @@ pub struct OpSuAtom {
 
     #[modifier]
     pub mem_order: MemOrder,
-    #[modifier]
+    #[modifier(def = MemEvictionPriority::Normal)]
     pub mem_eviction_priority: MemEvictionPriority,
 
     #[src_type(SSA)]
@@ -4861,6 +4892,7 @@ impl DisplayOp for OpLdc {
     }
 }
 
+#[cfg(test)]
 impl WithDefaultParser for OpLdc {
     fn parse(input: &str) -> PResult<'_, Self> {
         let dst = terminated(preceded(whitespace, Dst::parse), fuzzy_tag(" ="));
@@ -4940,7 +4972,7 @@ pub struct OpAtom {
     pub mem_space: MemSpace,
     #[modifier]
     pub mem_order: MemOrder,
-    #[modifier]
+    #[modifier(def = MemEvictionPriority::Normal)]
     pub mem_eviction_priority: MemEvictionPriority,
 }
 
@@ -5112,6 +5144,7 @@ impl DisplayOp for OpCCtl {
     }
 }
 
+#[cfg(test)]
 impl WithDefaultParser for OpCCtl {
     fn parse(input: &str) -> PResult<'_, Self> {
         let mods = Permutation((MemSpace::parse, CCtlOp::parse));
@@ -5339,6 +5372,7 @@ impl DisplayOp for OpNop {
     }
 }
 
+#[cfg(test)]
 impl WithDefaultParser for OpNop {
     fn parse(input: &str) -> PResult<'_, Self> {
         preceded_unique(fuzzy_tag("nop "), Label::parse.opt())
@@ -5425,6 +5459,7 @@ impl DisplayOp for OpVote {
 }
 impl_display_for_op!(OpVote);
 
+#[cfg(test)]
 impl WithDefaultParser for OpVote {
     fn parse(input: &str) -> PResult<'_, Self> {
         let dst = (
@@ -5588,6 +5623,7 @@ impl PhiAllocator {
         PhiAllocator { count: 0 }
     }
 
+    #[cfg(test)]
     pub fn from_next_usable(count: u32) -> PhiAllocator {
         PhiAllocator { count }
     }
@@ -5647,6 +5683,7 @@ impl DisplayOp for OpPhiSrcs {
 }
 impl_display_for_op!(OpPhiSrcs);
 
+#[cfg(test)]
 impl WithDefaultParser for OpPhiSrcs {
     fn parse<'a>(input: &'a str) -> PResult<'a, Self> {
         let phi = preceded(whitespace.and(one_of("φp")), u32::parse)
@@ -5712,6 +5749,7 @@ impl DisplayOp for OpPhiDsts {
 }
 impl_display_for_op!(OpPhiDsts);
 
+#[cfg(test)]
 impl WithDefaultParser for OpPhiDsts {
     fn parse(input: &str) -> PResult<'_, Self> {
         let phi = Dst::parse
@@ -5842,6 +5880,7 @@ impl DisplayOp for OpParCopy {
 }
 impl_display_for_op!(OpParCopy);
 
+#[cfg(test)]
 impl WithDefaultParser for OpParCopy {
     fn parse(input: &str) -> PResult<'_, Self> {
         let tmp = delimited(tag("["), RegRef::parse, tag("]")).opt();
@@ -5892,6 +5931,7 @@ impl DisplayOp for OpRegOut {
 }
 impl_display_for_op!(OpRegOut);
 
+#[cfg(test)]
 impl WithDefaultParser for OpRegOut {
     fn parse(input: &str) -> PResult<'_, Self> {
         preceded_unique(
@@ -5965,6 +6005,7 @@ impl fmt::Display for OpAnnotate {
     }
 }
 
+#[cfg(test)]
 impl WithDefaultParser for OpAnnotate {
     fn parse(input: &str) -> PResult<'_, Self> {
         line_comment("//")
@@ -6085,8 +6126,8 @@ pub enum Op {
     Swap(OpSwap),
     ParCopy(OpParCopy),
     RegOut(OpRegOut),
-    Out(OpOut),
     OutFinal(OpOutFinal),
+    Out(OpOut),
     Annotate(OpAnnotate),
 }
 impl_display_for_op!(Op);
@@ -6171,6 +6212,7 @@ impl fmt::Display for PredRef {
     }
 }
 
+#[cfg(test)]
 impl WithDefaultParser for PredRef {
     fn parse(input: &str) -> PResult<'_, Self> {
         (
@@ -6241,6 +6283,7 @@ impl fmt::Display for Pred {
     }
 }
 
+#[cfg(test)]
 impl WithDefaultParser for Pred {
     fn parse(input: &str) -> PResult<'_, Self> {
         preceded(whitespace, tag("!").opt().and(PredRef::parse))
@@ -6351,6 +6394,7 @@ impl fmt::Display for InstrDeps {
     }
 }
 
+#[cfg(test)]
 impl WithDefaultParser for InstrDeps {
     fn parse(input: &str) -> PResult<'_, Self> {
         let bit_parser = take_while1(|c| c.is_digit(2)).and_then(|x| {
@@ -6671,6 +6715,7 @@ impl fmt::Display for Instr {
     }
 }
 
+#[cfg(test)]
 impl WithDefaultParser for Instr {
     fn parse(input: &str) -> PResult<'_, Self> {
         let pred = preceded_unique(tag("@"), Pred::parse).opt().map(|x| {
@@ -6925,8 +6970,11 @@ impl fmt::Display for Function {
     }
 }
 
+#[cfg(test)]
 impl WithDefaultParser for Function {
     fn parse(input: &str) -> PResult<'_, Self> {
+        use std::collections::{HashMap, HashSet};
+
         let block_st = preceded(
             tag("block"),
             (
@@ -6971,7 +7019,8 @@ impl WithDefaultParser for Function {
             Ok((input, (idx, pred, succ, block)))
         };
 
-        let compelte = many_terminated(preceded(newl, block), newl.and(eoi));
+        let compelte =
+            many_terminated(preceded(wsnewl, block), wsnewl.and(eoi));
         let (rest, res) = compelte.parse(input)?;
 
         let mut nodes = Vec::new();
@@ -7377,6 +7426,15 @@ pub fn max_warps_per_sm(gprs: u32) -> u32 {
     min(max_warps, 48)
 }
 
+macro_rules! pass {
+    ($s: expr, $pass: ident) => {
+        $s.$pass();
+        if DEBUG.print() {
+            eprintln!("NAK IR after {}:\n{}", stringify!($pass), $s);
+        }
+    };
+}
+
 pub struct Shader<'a> {
     pub sm: &'a dyn ShaderModel,
     pub info: ShaderInfo,
@@ -7401,6 +7459,40 @@ impl Shader<'_> {
         for f in &mut self.functions {
             f.map_instrs(&mut map);
         }
+    }
+
+    pub fn optimize(&mut self) {
+        let s = self;
+        if DEBUG.print() {
+            eprintln!("NAK IR:\n{}", &s);
+        }
+
+        pass!(s, opt_bar_prop);
+        pass!(s, opt_uniform_instrs);
+        pass!(s, opt_copy_prop);
+        pass!(s, opt_prmt);
+        pass!(s, opt_lop);
+        pass!(s, opt_copy_prop);
+        pass!(s, opt_dce);
+        pass!(s, opt_out);
+    }
+
+    pub fn finalize(&mut self) {
+        let s = self;
+
+        pass!(s, legalize);
+        pass!(s, assign_regs);
+        pass!(s, lower_par_copies);
+        pass!(s, lower_copy_swap);
+        if s.sm.sm() >= 70 {
+            pass!(s, opt_jump_thread);
+        } else {
+            pass!(s, opt_crs);
+        }
+
+        s.remove_annotations();
+
+        pass!(s, calc_instr_deps);
     }
 
     /// Remove all annotations, presumably before encoding the shader.

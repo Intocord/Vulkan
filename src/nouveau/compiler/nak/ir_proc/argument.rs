@@ -524,10 +524,10 @@ impl OpArgument {
             }
             (ArgType::Src, ArgumentFormat::Addr { offset: None }) => {
                 quote! { FmtAddr::parse }
-            },
+            }
             (ArgType::Src, ArgumentFormat::Addr { offset: Some(_) }) => {
                 quote! { FmtAddr::parse.and_then(|FmtAddr { src, off }| Ok((src, off.try_into().map_err(|_| "Offset too large")?))) }
-            },
+            }
             (ty, fmt) => {
                 panic!("Unknown type-format combination! {ty:?} {fmt:?}")
             }

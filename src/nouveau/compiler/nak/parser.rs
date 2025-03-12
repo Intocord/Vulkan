@@ -56,7 +56,6 @@ impl<'a> ParseError<'a> {
         self.context.push(ctx.into());
     }
 
-    #[allow(dead_code)] // Used in tests
     pub fn with_full_text(self, text: &'a str) -> ContextParseError<'a> {
         ContextParseError {
             error: self,
@@ -200,6 +199,17 @@ pub trait Parser<'a>: Sized {
         move |input| match self.parse(input) {
             Ok((rem, data)) => Ok((rem, fun(data))),
             Err(x) => Err(x),
+        }
+    }
+
+    fn map_err<T: Into<ErrorKind>>(
+        self,
+        fun: impl Fn(ErrorKind) -> T,
+    ) -> impl Fn(&'a str) -> PResult<'a, Self::O> {
+        move |input| match self.parse(input) {
+            Ok(x) => Ok(x),
+            Err(e) if e.is_unrecoverable => Err(e),
+            Err(e) => Err(ParseError::new(e.input, fun(e.reason).into())),
         }
     }
 
@@ -482,10 +492,6 @@ pub fn wsnewl(input: &str) -> PResult<'_, &str> {
     take_while(|c| " \t\n\r".contains(c)).parse(input)
 }
 
-pub fn newl(input: &str) -> PResult<'_, &str> {
-    tag("\n").or(tag("\r\n")).parse(input)
-}
-
 // This parser returns Ok(()), if it matches the end of input,
 // It returns a ParseError in every other case.
 pub fn eoi(input: &str) -> PResult<'_, ()> {
@@ -628,7 +634,7 @@ pub trait ParseAndExt<'a>: Sized {
 pub struct ParseOr<T: Sized>(T);
 
 macro_rules! impl_parse_or {
-    ($x:ident, $($xn:ident),*) => {
+    ($x:ident, $($xn:ident, )*) => {
 
         impl<'a, $x $(, $xn)*> Parser<'a> for ParseOr<($x, $($xn),*)> where $x: Parser<'a>, $($xn: Parser<'a, O = $x::O>), * {
             type O = $x::O;
@@ -643,9 +649,9 @@ macro_rules! impl_parse_or {
             }
         }
 
-        impl_parse_or!{$($xn), *}
+        impl_parse_or!{$($xn, )*}
     };
-    ($x:ident) => {};
+    () => {};
 }
 macro_rules! impl_parse_or_inner {
     ($self:tt $input:tt, $i:tt, $fcount:ident, $($count:ident),*) => {
@@ -681,13 +687,13 @@ impl_parse_or! {
     E,
     F,
     G,
-    H
+    H,
 }
 
 pub struct ParseAnd<T: Sized>(T);
 
 macro_rules! impl_parse_and {
-    ($x:ident $lx:ident, $($xn:ident $lxn:ident),*) => {
+    ($x:ident $lx:ident, $($xn:ident $lxn:ident, )*) => {
         impl<'a, $x $(, $xn)*> Parser<'a> for ParseAnd<($x, $($xn),*)> where $x: Parser<'a>, $($xn: Parser<'a>), * {
             type O = ($x::O, $($xn::O),*);
 
@@ -706,9 +712,9 @@ macro_rules! impl_parse_and {
             }
         }
 
-        impl_parse_and!($($xn $lxn), *);
+        impl_parse_and!($($xn $lxn, )*);
     };
-    ($x:ident $lx:ident) => {};
+    () => {};
 }
 
 impl_parse_and! {
@@ -719,45 +725,7 @@ impl_parse_and! {
     E e,
     F f,
     G g,
-    H h
-}
-
-// 1-tuple cases, useful for edge-case removal in code generation
-impl<'a, A> Parser<'a> for ParseAnd<(A,)>
-where
-    A: Parser<'a>,
-{
-    type O = (A::O,);
-
-    fn parse(&self, input: &'a str) -> PResult<'a, Self::O> {
-        self.0 .0.parse(input).map(|(r, x)| (r, (x,)))
-    }
-}
-impl<'a, A> ParseAndExt<'a> for (A,)
-where
-    A: Parser<'a>,
-{
-    fn and(self) -> ParseAnd<Self> {
-        ParseAnd(self)
-    }
-}
-impl<'a, A> Parser<'a> for ParseOr<(A,)>
-where
-    A: Parser<'a>,
-{
-    type O = (A::O,);
-
-    fn parse(&self, input: &'a str) -> PResult<'a, Self::O> {
-        self.0 .0.parse(input).map(|(r, x)| (r, (x,)))
-    }
-}
-impl<'a, A> ParseOrExt<'a> for (A,)
-where
-    A: Parser<'a>,
-{
-    fn or(self) -> ParseOr<Self> {
-        ParseOr(self)
-    }
+    H h,
 }
 
 macro_rules! impl_parse_for_unum {

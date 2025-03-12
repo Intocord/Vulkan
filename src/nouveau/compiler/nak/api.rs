@@ -380,15 +380,6 @@ fn eprint_hex(label: &str, data: &[u32]) {
     eprintln!("");
 }
 
-macro_rules! pass {
-    ($s: expr, $pass: ident) => {
-        $s.$pass();
-        if DEBUG.print() {
-            eprintln!("NAK IR after {}:\n{}", stringify!($pass), $s);
-        }
-    };
-}
-
 fn nak_compile_shader_internal(
     nir: *mut nir_shader,
     dump_asm: bool,
@@ -415,32 +406,8 @@ fn nak_compile_shader_internal(
 
     let mut s = nak_shader_from_nir(nak, nir, sm.as_ref());
 
-    if DEBUG.print() {
-        eprintln!("NAK IR:\n{}", &s);
-    }
-
-    pass!(s, opt_bar_prop);
-    pass!(s, opt_uniform_instrs);
-    pass!(s, opt_copy_prop);
-    pass!(s, opt_prmt);
-    pass!(s, opt_lop);
-    pass!(s, opt_copy_prop);
-    pass!(s, opt_dce);
-    pass!(s, opt_out);
-    pass!(s, legalize);
-    pass!(s, assign_regs);
-    pass!(s, lower_par_copies);
-    pass!(s, lower_copy_swap);
-    if nak.sm >= 70 {
-        pass!(s, opt_jump_thread);
-    } else {
-        pass!(s, opt_crs);
-    }
-
-    s.remove_annotations();
-
-    pass!(s, calc_instr_deps);
-
+    s.optimize();
+    s.finalize();
     s.gather_info();
 
     let mut asm = String::new();

@@ -264,6 +264,7 @@ fn emit_enum_parse(
 
     let err_str = format!("No variant of {enum_type} matches");
     Ok(quote! {
+        #[cfg(test)]
         impl crate::parser::WithDefaultParser for #enum_type {
             fn parse<'a>(input: &'a str) -> crate::parser::PResult<'a, Self> {
                 #(

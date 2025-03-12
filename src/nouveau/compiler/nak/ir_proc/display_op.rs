@@ -319,6 +319,8 @@ impl Instruction {
         let parse_arg_idents = args.iter().map(|x| x.list_tokens());
         let context = format!("In opcode {}", name.value());
         let x = quote! {
+
+            #[cfg(test)]
             impl WithDefaultParser for #ident {
                 fn parse<'a>(input: &'a str) -> PResult<'a, Self> {
                     use crate::parser as __p;

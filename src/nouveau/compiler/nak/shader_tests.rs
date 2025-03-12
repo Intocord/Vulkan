@@ -1,8 +1,10 @@
-use crate::ir::{Function, Shader, ShaderInfo, ShaderModel};
+use crate::ir::{Function, SSAValue, Shader, ShaderModel};
 use crate::parser::WithDefaultParser;
 use crate::sm50::ShaderModel50;
+use std::collections::{hash_map::Entry, HashMap, HashSet};
+use std::fmt::Display;
 
-const SHADER_SOURCES: &[&str] = &[
+const PARSER_SHADER_SOURCES: &[&str] = &[
     r#"
 block.u 0 L0 [] -> {
  %ur1 = copy rZ
@@ -144,30 +146,270 @@ fn parse_shader_body(body: &str) -> Vec<Function> {
     vec![functions]
 }
 
-pub fn create_shader<'a>(
-    sm: &'a dyn ShaderModel,
-    info: ShaderInfo,
-    functions: Vec<Function>,
-) -> Shader<'a> {
-    Shader {
-        info,
-        sm,
-        functions,
+trait ShaderExt: Display {
+    fn from_source<'a>(sm: &'a dyn ShaderModel, source: &str) -> Shader<'a>;
+
+    /// We cannot easily detect formal equivalence between
+    /// two programs, this method only tests for basic SSA equivalence.
+    /// So that two programs with the same opcodes that use different
+    /// SSA indices can be considered equivalent.
+    fn is_equivalent(&self, other: &str) -> Result<(), String>;
+
+    fn assert_equivalence(&self, other: &str) {
+        let Err(res) = self.is_equivalent(other) else {
+            return;
+        };
+        eprintln!("Shaders differ!");
+        eprintln!("{}", res);
+        eprintln!("Original:\n{self}");
+        eprintln!("Expected:\n{other}");
+        panic!("Shader equivalence failed");
+    }
+}
+
+impl ShaderExt for Shader<'_> {
+    fn from_source<'a>(sm: &'a dyn ShaderModel, source: &str) -> Shader<'a> {
+        Shader {
+            info: Default::default(),
+            sm,
+            functions: parse_shader_body(source),
+        }
+    }
+
+    fn is_equivalent(&self, other: &str) -> Result<(), String> {
+        let other = parse_shader_body(other);
+        assert_eq!(self.functions.len(), 1);
+        assert_eq!(other.len(), 1);
+
+        let mut ssa_map = HashMap::new();
+        let mut ssa_used = HashSet::new();
+
+        let this = &self.functions[0];
+        let mut other = other.into_iter().next().unwrap();
+        if this.blocks.len() != other.blocks.len() {
+            return Err(format!("Number of CFG blocks differs"));
+        }
+        for (block, oblock) in this.blocks.iter().zip(other.blocks.iter_mut()) {
+            let label = block.label;
+            if label != oblock.label {
+                return Err(format!(
+                    "Block label differs: {label} != {}",
+                    oblock.label
+                ));
+            }
+            if block.uniform != oblock.uniform {
+                return Err(format!("Block {label} uniformity differs"));
+            }
+            if block.instrs.len() != oblock.instrs.len() {
+                return Err(format!("Block {label} instruction differs"));
+            }
+            let instrs = block.instrs.iter().zip(oblock.instrs.iter_mut());
+            for (instr, oinstr) in instrs {
+                let mut map_ssa = |a: SSAValue, b: &mut SSAValue| {
+                    let found = ssa_map.entry(*b);
+                    let found = match found {
+                        Entry::Occupied(x) => *x.get(),
+                        Entry::Vacant(x) => {
+                            if ssa_used.contains(&a) {
+                                return Err(format!(
+                                    "Cannot find equivalent SSA value for {b}"
+                                ));
+                            }
+                            ssa_used.insert(a);
+                            *x.insert(a)
+                        }
+                    };
+                    if a != found {
+                        return Err(format!("Problem mapping {b} into {a}, expected: {found} from previous instrs"));
+                    }
+                    *b = a;
+                    Ok(())
+                };
+
+                let dst_ssa = instr.dsts().iter().flat_map(|x| x.iter_ssa());
+                let odst_ssa =
+                    oinstr.dsts_mut().iter_mut().flat_map(|x| x.iter_ssa_mut());
+                for (a, b) in dst_ssa.zip(odst_ssa) {
+                    map_ssa(*a, b)?;
+                }
+
+                let src_ssa = instr.srcs().iter().flat_map(|x| x.iter_ssa());
+                let osrc_ssa =
+                    oinstr.srcs_mut().iter_mut().flat_map(|x| x.iter_ssa_mut());
+
+                for (a, b) in src_ssa.zip(osrc_ssa) {
+                    map_ssa(*a, b)?;
+                }
+
+                // How do we compare Ops?
+                // Well, we print them and compare the strings
+                let instr = instr.to_string();
+                let oinstr = oinstr.to_string();
+                if instr != oinstr {
+                    return Err(format!("Instructions differ:\n| Expected: {instr}\n| Found: {oinstr}"));
+                }
+            }
+        }
+        Ok(())
     }
 }
 
 #[test]
 fn test_parser() {
     let model = ShaderModel50::new(50);
-    for (i, source) in SHADER_SOURCES.iter().enumerate() {
-        let info = ShaderInfo::default();
-        let body = parse_shader_body(source);
-        let shader = create_shader(&model, info, body);
+    for (i, source) in PARSER_SHADER_SOURCES.iter().enumerate() {
+        let shader = Shader::from_source(&model, source);
         let shader_txt = format!("{shader}");
         assert_eq!(
             source.trim(),
             shader_txt.trim(),
-            "Error with shader source{i}"
+            "Error with shader source {i}"
         );
     }
+}
+
+fn assert_optimization_equivalence_with(
+    before: &str,
+    after: &str,
+    opt: impl FnOnce(&mut Shader),
+) {
+    let model = ShaderModel50::new(50);
+    let mut shader = Shader::from_source(&model, before);
+    opt(&mut shader);
+    shader.optimize();
+    shader.assert_equivalence(after);
+}
+
+fn assert_optimization_equivalence(before: &str, after: &str) {
+    assert_optimization_equivalence_with(before, after, |s| s.optimize())
+}
+
+#[test]
+fn test_opt_b2i2b() {
+    assert_optimization_equivalence(
+        r#"
+block.u 0 L0 [] -> {
+ %r1      = copy c[0][0]
+ null %p2 = suld.p.2d.strong.gpu {%r1 %r1} %r1 0xf
+ %r3      = sel %p2 rZ 0x1
+ %p4      = isetp.ne.i32 %r3 rZ
+ %r5      = sel %p4 14 15
+            out.final { %r5 }
+            exit
+} -> []
+"#,
+        r#"
+block.u 0 L0 [] -> {
+ %r5      = copy c[0][0]
+ null %p1 = suld.p.2d.strong.gpu {%r5 %r5} %r5 0xf
+ %r10     = sel !%p1 0xe 0xf
+            out.final { %r10 }
+            exit
+} -> []
+"#,
+    );
+}
+
+#[test]
+fn test_opt_copy() {
+    // Taken from vkgears
+    assert_optimization_equivalence(
+        r#"
+block.u 0 L0 [] -> {
+ %ur41            = copy c[0x0][0x54]
+ {%r42 %r43 %r44} = ald 0x1 a[0x90] c=3
+ %r45             = fmul.ftz %ur41 %r44
+                    out.final { %r45 }
+                    exit
+} -> []
+"#,
+        r#"
+block.u 0 L0 [] -> {
+ {%r42 %r43 %r44} = ald 0x1 a[0x90] c=3
+ %r45             = fmul.ftz c[0x0][0x54] %r44
+                    out.final { %r45 }
+                    exit
+} -> []
+"#,
+    );
+}
+
+#[test]
+fn test_opt_copy_modifiers() {
+    // Check that bnot is copied too.
+    assert_optimization_equivalence(
+        r#"
+block.u 0 L0 [] -> {
+ %r10     = copy c[0x0][0x54]
+ %p1      = isetp.eq.u32 %r10 0
+ %p2 null = plop3 !%p1 0 0 LUT[0xf0] LUT[0]
+ %r3      = copy c[0x0][0x10]
+ %r5      = sel %p2 %r3 rZ
+            out.final { %r5 }
+            exit
+} -> []
+"#,
+        r#"
+block.u 0 L0 [] -> {
+ %p1 = isetp.eq.u32 c[0x0][0x54] 0x0
+ %r2 = sel !%p1 c[0x0][0x10] rZ
+       out.final { %r2 }
+       exit
+} -> []
+"#,
+    );
+    // Here instead, modifier cannot be copied
+    // (iadd2 does not support float modifiers)
+    assert_optimization_equivalence(
+        r#"
+block.u 0 L0 [] -> {
+ %r1  = copy c[0][0]
+ %r2  = fadd -|%r1| 0x80000000
+ %r3  = iadd2 %r2 5
+        out.final { %r3 }
+        exit
+} -> []
+"#,
+        r#"
+block.u 0 L0 [] -> {
+ %r1  = fadd -|c[0][0]| 0x80000000
+ %r2  = iadd2 %r1 5
+        out.final { %r2 }
+        exit
+} -> []
+"#,
+    );
+}
+
+#[test]
+fn test_opt_jump_threads() {
+    // L1 directly jumps to the next block
+    // we can remove it directly
+    assert_optimization_equivalence_with(
+        r#"
+block.u 0 L0 [] -> {
+%r10     = copy c[0x0][0x54]
+           bra L1
+} -> [1]
+
+block.u 1 L1 [0] -> {
+           bra L2
+} -> [2]
+
+block.u 2 L2 [1] -> {
+           out.final { %r10 }
+           exit
+} -> []
+"#,
+        r#"
+block.u 0 L0 [] -> {
+%r10     = copy c[0x0][0x54]
+} -> [1]
+block.u 1 L2 [0] -> {
+           out.final { %r10 }
+           exit
+} -> []
+"#,
+        |s| s.opt_jump_thread(),
+    );
 }
