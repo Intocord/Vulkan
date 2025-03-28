@@ -7,8 +7,18 @@ extern crate nak_ir_proc;
 use bitview::{BitMutView, BitView};
 use nak_bindings::*;
 
+use crate::api::{GetDebugFlags, DEBUG};
 pub use crate::builder::{Builder, InstrBuilder, SSABuilder, SSAInstrBuilder};
 use crate::legalize::LegalizeBuilder;
+
+#[cfg(test)]
+use crate::parser::{
+    delimited, eoi, fuzzy_tag, line_comment, many_terminated, one_of,
+    parse_within, preceded, preceded_unique, separated_list_terminated, tag,
+    take_while, take_while1, terminated, whitespace, wsnewl, ErrorKind,
+    OptionalPermutation, PResult, ParseAndExt, ParseError, ParseOrExt, Parser,
+    Permutation, WithDefaultParser,
+};
 use crate::sph::{OutputTopology, PixelImap};
 use compiler::as_slice::*;
 use compiler::cfg::CFG;
@@ -29,6 +39,15 @@ pub struct Label {
 impl fmt::Display for Label {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "L{}", self.idx)
+    }
+}
+
+#[cfg(test)]
+impl WithDefaultParser for Label {
+    fn parse(input: &str) -> PResult<'_, Self> {
+        preceded(tag("L"), u32::parse)
+            .map(|idx| Label { idx })
+            .parse(input)
     }
 }
 
@@ -158,6 +177,22 @@ impl RegFile {
             RegFile::Bar => "b",
             RegFile::Mem => "m",
         }
+    }
+
+    #[cfg(test)]
+    fn parse_prefix(input: &str) -> PResult<'_, Self> {
+        (
+            tag("r").map(|_| RegFile::GPR),
+            tag("ur").map(|_| RegFile::UGPR),
+            tag("p").map(|_| RegFile::Pred),
+            tag("up").map(|_| RegFile::UPred),
+            tag("c").map(|_| RegFile::Carry),
+            tag("b").map(|_| RegFile::Bar),
+            tag("m").map(|_| RegFile::Mem),
+        )
+            .or()
+            .map_err(|_| "No matching register prefix")
+            .parse(input)
     }
 }
 
@@ -411,6 +446,16 @@ impl fmt::Display for SSAValue {
     }
 }
 
+#[cfg(test)]
+impl WithDefaultParser for SSAValue {
+    fn parse(input: &str) -> PResult<'_, Self> {
+        tag("%")
+            .and(RegFile::parse_prefix.and(u32::parse))
+            .map(|(_, (f, id))| SSAValue::new(f, id))
+            .parse(input)
+    }
+}
+
 /// A reference to one or more SSA values
 ///
 /// Because each SSA value represents a single 1 or 32-bit scalar, we need a way
@@ -572,6 +617,28 @@ impl fmt::Display for SSARef {
     }
 }
 
+#[cfg(test)]
+impl WithDefaultParser for SSARef {
+    fn parse(input: &str) -> PResult<'_, Self> {
+        let single = SSAValue::parse.map(|x| x.into());
+        let multi = preceded(
+            tag("{"),
+            separated_list_terminated(
+                SSAValue::parse,
+                whitespace,
+                tag("}").ws(),
+            )
+            .mark_unrecoverable(),
+        )
+        .and_then_unrecoverable(|x| {
+            SSARef::try_from(x.as_slice())
+                .map_err(|_| "SSA reference must have 1 to 4 components".into())
+        });
+
+        (single, multi).or().parse(input)
+    }
+}
+
 pub struct SSAValueAllocator {
     count: u32,
 }
@@ -579,6 +646,11 @@ pub struct SSAValueAllocator {
 impl SSAValueAllocator {
     pub fn new() -> SSAValueAllocator {
         SSAValueAllocator { count: 0 }
+    }
+
+    #[cfg(test)]
+    pub fn from_max_id(count: u32) -> SSAValueAllocator {
+        SSAValueAllocator { count }
     }
 
     #[allow(dead_code)]
@@ -671,8 +743,39 @@ impl fmt::Display for RegRef {
     }
 }
 
-#[derive(Clone, Copy)]
+#[cfg(test)]
+impl WithDefaultParser for RegRef {
+    fn parse(input: &str) -> PResult<'_, Self> {
+        (
+            RegFile::parse_prefix,
+            u32::parse,
+            preceded(tag(".."), u8::parse).opt(),
+        )
+            .and()
+            .and_then(|(file, base_idx, idx)| {
+                let idx = idx.map(|x| x as u32).unwrap_or(base_idx + 1);
+                if idx <= base_idx {
+                    return Err(
+                        "Register reference must have at least one component"
+                            .into(),
+                    );
+                }
+                let comps = idx - base_idx;
+                if comps > 8 {
+                    return Err(
+                        "Register reference must have at most 8 components"
+                            .into(),
+                    );
+                }
+                Ok(RegRef::new(file, base_idx, comps as u8))
+            })
+            .parse(input)
+    }
+}
+
+#[derive(Clone, Copy, EnumDisplay, EnumParse)]
 pub enum Dst {
+    #[format("null")]
     None,
     SSA(SSARef),
     Reg(RegRef),
@@ -712,6 +815,96 @@ impl Dst {
         }
         .iter_mut()
     }
+
+    #[cfg(test)]
+    pub fn is_predicate(&self) -> bool {
+        match self {
+            Dst::None => false,
+            Dst::SSA(ssa) => ssa.is_predicate(),
+            Dst::Reg(reg) => reg.is_predicate(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_gpr(&self) -> bool {
+        match self {
+            Dst::None => false,
+            Dst::SSA(ssa) => ssa.is_gpr(),
+            Dst::Reg(reg) => reg.is_gpr(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn supports_type(&self, dst_type: &DstType) -> bool {
+        if *dst_type == DstType::Vec {
+            return true;
+        }
+
+        let file = match self {
+            // Everything is compatible with None (discard result)
+            Dst::None => return true,
+            Dst::SSA(ssaref) => match ssaref.file() {
+                Some(x) => x,
+                None => return false, // No idea.
+            },
+            Dst::Reg(reg_ref) => reg_ref.file(),
+        };
+        match dst_type {
+            DstType::Pred => self.is_predicate(),
+            DstType::GPR => self.is_gpr(),
+            // UGPR does not support floats
+            DstType::F16 | DstType::F16v2 | DstType::F32 | DstType::F64 => {
+                file == RegFile::GPR
+            }
+            DstType::Carry => file == RegFile::Carry,
+            DstType::Bar => file == RegFile::Bar,
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn parse_list<'a>(input: &'a str) -> PResult<'a, Vec<Dst>> {
+        let parser = (
+            many_terminated(preceded(whitespace, Dst::parse), tag("=").ws()),
+            whitespace.map(|_| Vec::new()),
+        )
+            .or();
+
+        parser.parse(input)
+    }
+
+    /// Validates the parsed dst-list to be compliant to a DstType slice.
+    ///
+    /// This could be done while parsing, so why isn't it?
+    /// By splitting dst validation we can only do it after opcode matching,
+    /// thus we can offer better errors since this will be an unrecoverable error.
+    #[cfg(test)]
+    pub fn validate_parsed<const N: usize>(
+        dsts: Vec<Dst>,
+        expected: &[DstType; N],
+    ) -> Result<[Dst; N], ErrorKind> {
+        if dsts.is_empty() && !expected.is_empty() {
+            return Err("Expected at least one dst!".into());
+        }
+        if dsts.len() > N {
+            return Err(format!(
+                "Too many dst registers, opcode expects at most {N}."
+            )
+            .into());
+        }
+        let mut res = [Dst::None; N];
+        for ((dst, resi), ty) in
+            dsts.into_iter().zip(res.iter_mut()).zip(expected.iter())
+        {
+            if !dst.supports_type(ty) {
+                return Err(
+                    format!("Dst {dst} does not support type {ty:?}").into()
+                );
+            }
+            *resi = dst;
+        }
+        Ok(res)
+    }
 }
 
 impl From<RegRef> for Dst {
@@ -723,17 +916,6 @@ impl From<RegRef> for Dst {
 impl<T: Into<SSARef>> From<T> for Dst {
     fn from(ssa: T) -> Dst {
         Dst::SSA(ssa.into())
-    }
-}
-
-impl fmt::Display for Dst {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Dst::None => write!(f, "null")?,
-            Dst::SSA(v) => v.fmt(f)?,
-            Dst::Reg(r) => r.fmt(f)?,
-        }
-        Ok(())
     }
 }
 
@@ -758,6 +940,22 @@ impl fmt::Display for CBuf {
     }
 }
 
+#[cfg(test)]
+impl WithDefaultParser for CBuf {
+    fn parse(input: &str) -> PResult<'_, Self> {
+        delimited(tag("c["), u8::parse, tag("]"))
+            .map(CBuf::Binding)
+            .or(delimited(
+                tag("cx["),
+                SSARef::parse
+                    .map(CBuf::BindlessSSA)
+                    .or(RegRef::parse.map(CBuf::BindlessUGPR)),
+                tag("]"),
+            ))
+            .parse(input)
+    }
+}
+
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 pub struct CBufRef {
     pub buf: CBuf,
@@ -776,6 +974,16 @@ impl CBufRef {
 impl fmt::Display for CBufRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}[{:#x}]", self.buf, self.offset)
+    }
+}
+
+#[cfg(test)]
+impl WithDefaultParser for CBufRef {
+    fn parse(input: &str) -> PResult<'_, Self> {
+        CBuf::parse
+            .and(delimited(tag("["), u16::parse, tag("]")))
+            .map(|(buf, offset)| CBufRef { buf, offset })
+            .parse(input)
     }
 }
 
@@ -962,6 +1170,23 @@ impl fmt::Display for SrcRef {
     }
 }
 
+#[cfg(test)]
+impl WithDefaultParser for SrcRef {
+    fn parse(input: &str) -> PResult<'_, Self> {
+        (
+            tag("rZ").map(|_| SrcRef::Zero),
+            tag("pT").map(|_| SrcRef::True),
+            tag("pF").map(|_| SrcRef::False),
+            u32::parse.map(SrcRef::Imm32),
+            CBufRef::parse.map(SrcRef::CBuf),
+            SSARef::parse.map(SrcRef::SSA),
+            RegRef::parse.map(SrcRef::Reg),
+        )
+            .or()
+            .parse(input)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum SrcMod {
     None,
@@ -1056,9 +1281,10 @@ impl SrcMod {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, ModifierDisplay, ModifierParse)]
 #[allow(dead_code)]
 pub enum SrcSwizzle {
+    #[modifier(default)]
     None,
     Xx,
     Yy,
@@ -1067,16 +1293,6 @@ pub enum SrcSwizzle {
 impl SrcSwizzle {
     pub fn is_none(&self) -> bool {
         matches!(self, SrcSwizzle::None)
-    }
-}
-
-impl fmt::Display for SrcSwizzle {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            SrcSwizzle::None => Ok(()),
-            SrcSwizzle::Xx => write!(f, ".xx"),
-            SrcSwizzle::Yy => write!(f, ".yy"),
-        }
     }
 }
 
@@ -1378,6 +1594,48 @@ impl Src {
             SrcType::Bar => self.src_mod.is_none() && self.src_ref.is_barrier(),
         }
     }
+
+    #[cfg(test)]
+    pub fn parse<'a>(ty: SrcType) -> impl Fn(&'a str) -> PResult<'a, Self> {
+        let inner = || {
+            SrcRef::parse
+                .and(
+                    SrcSwizzle::parse
+                        .opt()
+                        .map(|x| x.unwrap_or(SrcSwizzle::None)),
+                )
+                .map(|(src_ref, src_swizzle)| Src {
+                    src_ref,
+                    src_mod: SrcMod::None,
+                    src_swizzle,
+                })
+        };
+        let abs = delimited(tag("|"), inner(), tag("|")).map(|x| x.fabs());
+        let negabs =
+            delimited(tag("-|"), inner(), tag("|")).map(|x| x.fabs().fneg());
+        let bnot = preceded(tag("!"), inner()).map(|x| x.bnot());
+        let ifnot = preceded(tag("-"), inner()).map(move |x| {
+            if matches!(
+                ty,
+                SrcType::F16 | SrcType::F16v2 | SrcType::F32 | SrcType::F64
+            ) {
+                x.fneg()
+            } else {
+                x.ineg()
+            }
+        });
+        (abs, negabs, bnot, ifnot, inner())
+            .or()
+            .and_then(move |x| {
+                // TODO: enable this check when all instructions
+                // emit valid Srcs.
+                /*if !x.supports_type(&ty) {
+                    return Err(format!("Unsupported src for type {ty:?} (src={x})").into());
+                }*/
+                Ok(x)
+            })
+            .add_context(|| "While parsing Src")
+    }
 }
 
 impl<T: Into<SrcRef>> From<T> for Src {
@@ -1405,6 +1663,15 @@ impl fmt::Display for Src {
     }
 }
 
+/// Metadata for source registers
+/// SSA | GPR -> must not have modifiers
+/// ALU -> SRC can only be CBuf, Imm, or GPR mut not have modifiers.
+/// F* -> FNeg FAbs FNegAbs
+/// I* -> INeg
+/// B32 -> BNot, must be a register
+/// Pred -> BNot, must be predicate
+/// Carry, Bar -> Special types, do not support modifiers
+/// Also documented in Src::supports_type
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum SrcType {
@@ -1702,7 +1969,36 @@ macro_rules! impl_display_for_op {
     };
 }
 
-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+struct FmtAddr {
+    src: Src,
+    off: i64,
+}
+
+impl fmt::Display for FmtAddr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let FmtAddr { src, off } = *self;
+        match (src.is_zero(), off) {
+            (true, n) => write!(f, "[{n:#x}]"),
+            (false, 0) => write!(f, "[{src}]"),
+            (false, n) => write!(f, "[{src}{n:+#x}]"),
+        }?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl WithDefaultParser for FmtAddr {
+    fn parse(input: &str) -> PResult<'_, Self> {
+        let inner = Src::parse(SrcType::GPR).opt().and(i64::parse.opt());
+        let (rest, (src, off)) =
+            delimited(tag("[").ws(), inner, tag("]").ws())(input)?;
+        let src = src.unwrap_or(Src::new_zero());
+        let off = off.unwrap_or(0);
+        Ok((rest, FmtAddr { src, off }))
+    }
+}
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq, ModifierDisplay, ModifierParse)]
 pub enum PredSetOp {
     And,
     Or,
@@ -1731,32 +2027,36 @@ impl PredSetOp {
     }
 }
 
-impl fmt::Display for PredSetOp {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            PredSetOp::And => write!(f, ".and"),
-            PredSetOp::Or => write!(f, ".or"),
-            PredSetOp::Xor => write!(f, ".xor"),
-        }
-    }
-}
-
 #[allow(dead_code)]
-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Eq, Hash, PartialEq, ModifierDisplay, ModifierParse)]
 pub enum FloatCmpOp {
+    #[modifier("eq")]
     OrdEq,
+    #[modifier("ne")]
     OrdNe,
+    #[modifier("lt")]
     OrdLt,
+    #[modifier("le")]
     OrdLe,
+    #[modifier("gt")]
     OrdGt,
+    #[modifier("ge")]
     OrdGe,
+    #[modifier("equ")]
     UnordEq,
+    #[modifier("neu")]
     UnordNe,
+    #[modifier("ltu")]
     UnordLt,
+    #[modifier("leu")]
     UnordLe,
+    #[modifier("gtu")]
     UnordGt,
+    #[modifier("geu")]
     UnordGe,
+    #[modifier("num")]
     IsNum,
+    #[modifier("nan")]
     IsNan,
 }
 
@@ -1778,28 +2078,7 @@ impl FloatCmpOp {
     }
 }
 
-impl fmt::Display for FloatCmpOp {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            FloatCmpOp::OrdEq => write!(f, ".eq"),
-            FloatCmpOp::OrdNe => write!(f, ".ne"),
-            FloatCmpOp::OrdLt => write!(f, ".lt"),
-            FloatCmpOp::OrdLe => write!(f, ".le"),
-            FloatCmpOp::OrdGt => write!(f, ".gt"),
-            FloatCmpOp::OrdGe => write!(f, ".ge"),
-            FloatCmpOp::UnordEq => write!(f, ".equ"),
-            FloatCmpOp::UnordNe => write!(f, ".neu"),
-            FloatCmpOp::UnordLt => write!(f, ".ltu"),
-            FloatCmpOp::UnordLe => write!(f, ".leu"),
-            FloatCmpOp::UnordGt => write!(f, ".gtu"),
-            FloatCmpOp::UnordGe => write!(f, ".geu"),
-            FloatCmpOp::IsNum => write!(f, ".num"),
-            FloatCmpOp::IsNan => write!(f, ".nan"),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Eq, Hash, PartialEq, ModifierDisplay, ModifierParse)]
 pub enum IntCmpOp {
     Eq,
     Ne,
@@ -1821,20 +2100,7 @@ impl IntCmpOp {
     }
 }
 
-impl fmt::Display for IntCmpOp {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            IntCmpOp::Eq => write!(f, ".eq"),
-            IntCmpOp::Ne => write!(f, ".ne"),
-            IntCmpOp::Lt => write!(f, ".lt"),
-            IntCmpOp::Le => write!(f, ".le"),
-            IntCmpOp::Gt => write!(f, ".gt"),
-            IntCmpOp::Ge => write!(f, ".ge"),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Eq, Hash, PartialEq, ModifierDisplay, ModifierParse)]
 pub enum IntCmpType {
     U32,
     I32,
@@ -1850,32 +2116,12 @@ impl IntCmpType {
     }
 }
 
-impl fmt::Display for IntCmpType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            IntCmpType::U32 => write!(f, ".u32"),
-            IntCmpType::I32 => write!(f, ".i32"),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Eq, Hash, PartialEq, ModifierDisplay, ModifierParse)]
 pub enum LogicOp2 {
     And,
     Or,
     Xor,
     PassB,
-}
-
-impl fmt::Display for LogicOp2 {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            LogicOp2::And => write!(f, "and"),
-            LogicOp2::Or => write!(f, "or"),
-            LogicOp2::Xor => write!(f, "xor"),
-            LogicOp2::PassB => write!(f, "pass_b"),
-        }
-    }
 }
 
 impl LogicOp2 {
@@ -1983,7 +2229,16 @@ impl fmt::Display for LogicOp3 {
     }
 }
 
-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+#[cfg(test)]
+impl WithDefaultParser for LogicOp3 {
+    fn parse(input: &str) -> PResult<'_, Self> {
+        delimited(tag("LUT["), u8::parse, tag("]"))
+            .map(|lut| LogicOp3 { lut })
+            .parse(input)
+    }
+}
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq, ModifierDisplay, ModifierParse)]
 pub enum FloatType {
     F16,
     F32,
@@ -2009,33 +2264,16 @@ impl FloatType {
     }
 }
 
-impl fmt::Display for FloatType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            FloatType::F16 => write!(f, ".f16"),
-            FloatType::F32 => write!(f, ".f32"),
-            FloatType::F64 => write!(f, ".f64"),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Eq, Hash, PartialEq, ModifierDisplay, ModifierParse)]
 pub enum FRndMode {
+    #[modifier("re")]
     NearestEven,
+    #[modifier("rm")]
     NegInf,
+    #[modifier("rp")]
     PosInf,
+    #[modifier("rz")]
     Zero,
-}
-
-impl fmt::Display for FRndMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            FRndMode::NearestEven => write!(f, ".re"),
-            FRndMode::NegInf => write!(f, ".rm"),
-            FRndMode::PosInf => write!(f, ".rp"),
-            FRndMode::Zero => write!(f, ".rz"),
-        }
-    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -2064,96 +2302,86 @@ impl fmt::Display for TexRef {
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[cfg(test)]
+impl WithDefaultParser for TexRef {
+    fn parse(input: &str) -> PResult<'_, Self> {
+        (
+            delimited(tag("tex["), u16::parse, tag("]")).map(TexRef::Bound),
+            (tag("c["), u8::parse, tag("]["), u16::parse, tag("]"))
+                .and()
+                .map(|(_, idx, _, offset, _)| {
+                    TexRef::CBuf(TexCBufRef { idx, offset })
+                }),
+            tag("bindless").map(|_| TexRef::Bindless),
+        )
+            .or()
+            .parse(input)
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, ModifierDisplay, ModifierParse)]
 pub enum TexDim {
+    #[modifier("1d")]
     _1D,
+    #[modifier("a1d")]
     Array1D,
     _2D,
+    #[modifier("2d")]
     Array2D,
     _3D,
+    #[modifier("3d")]
     Cube,
+    #[modifier("acube")]
     ArrayCube,
 }
 
-impl fmt::Display for TexDim {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            TexDim::_1D => write!(f, ".1d"),
-            TexDim::Array1D => write!(f, ".a1d"),
-            TexDim::_2D => write!(f, ".2d"),
-            TexDim::Array2D => write!(f, ".a2d"),
-            TexDim::_3D => write!(f, ".3d"),
-            TexDim::Cube => write!(f, ".cube"),
-            TexDim::ArrayCube => write!(f, ".acube"),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq, ModifierDisplay, ModifierParse)]
 pub enum TexLodMode {
+    #[modifier("la")]
     Auto,
+    #[modifier("lz")]
     Zero,
+    #[modifier("lb")]
     Bias,
+    #[modifier("ll")]
     Lod,
+    #[modifier("lc")]
     Clamp,
+    #[modifier("lb.lc")]
     BiasClamp,
 }
 
-impl fmt::Display for TexLodMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            TexLodMode::Auto => write!(f, "la"),
-            TexLodMode::Zero => write!(f, "lz"),
-            TexLodMode::Bias => write!(f, "lb"),
-            TexLodMode::Lod => write!(f, "ll"),
-            TexLodMode::Clamp => write!(f, "lc"),
-            TexLodMode::BiasClamp => write!(f, "lb.lc"),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq, ModifierDisplay, ModifierParse)]
 pub enum Tld4OffsetMode {
+    #[modifier("no_off")]
     None,
+    #[modifier("aoffi")]
     AddOffI,
+    #[modifier("ptp")]
     PerPx,
 }
 
-impl fmt::Display for Tld4OffsetMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Tld4OffsetMode::None => write!(f, "no_off"),
-            Tld4OffsetMode::AddOffI => write!(f, "aoffi"),
-            Tld4OffsetMode::PerPx => write!(f, "ptp"),
-        }
-    }
-}
-
 #[allow(dead_code)]
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq, ModifierDisplay, ModifierParse)]
 pub enum TexQuery {
     Dimension,
     TextureType,
     SamplerPos,
 }
 
-impl fmt::Display for TexQuery {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            TexQuery::Dimension => write!(f, "dimension"),
-            TexQuery::TextureType => write!(f, "texture_type"),
-            TexQuery::SamplerPos => write!(f, "sampler_pos"),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq, ModifierDisplay, ModifierParse)]
 pub enum ImageDim {
+    #[modifier("1d")]
     _1D,
+    #[modifier("buf")]
     _1DBuffer,
+    #[modifier("a1d")]
     _1DArray,
+    #[modifier("2d")]
     _2D,
+    #[modifier("a2d")]
     _2DArray,
+    #[modifier("3d")]
     _3D,
 }
 
@@ -2170,20 +2398,9 @@ impl ImageDim {
     }
 }
 
-impl fmt::Display for ImageDim {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ImageDim::_1D => write!(f, ".1d"),
-            ImageDim::_1DBuffer => write!(f, ".buf"),
-            ImageDim::_1DArray => write!(f, ".a1d"),
-            ImageDim::_2D => write!(f, ".2d"),
-            ImageDim::_2DArray => write!(f, ".a2d"),
-            ImageDim::_3D => write!(f, ".3d"),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(
+    Clone, Copy, Debug, Eq, Hash, PartialEq, ModifierDisplay, ModifierParse,
+)]
 pub enum IntType {
     U8,
     I8,
@@ -2247,37 +2464,13 @@ impl IntType {
     }
 }
 
-impl fmt::Display for IntType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            IntType::U8 => write!(f, ".u8"),
-            IntType::I8 => write!(f, ".i8"),
-            IntType::U16 => write!(f, ".u16"),
-            IntType::I16 => write!(f, ".i16"),
-            IntType::U32 => write!(f, ".u32"),
-            IntType::I32 => write!(f, ".i32"),
-            IntType::U64 => write!(f, ".u64"),
-            IntType::I64 => write!(f, ".i64"),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Eq, Hash, PartialEq, ModifierDisplay, ModifierParse)]
 pub enum MemAddrType {
     A32,
     A64,
 }
 
-impl fmt::Display for MemAddrType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            MemAddrType::A32 => write!(f, ".a32"),
-            MemAddrType::A64 => write!(f, ".a64"),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Eq, Hash, PartialEq, ModifierDisplay, ModifierParse)]
 pub enum MemType {
     U8,
     I8,
@@ -2324,57 +2517,26 @@ impl MemType {
     }
 }
 
-impl fmt::Display for MemType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            MemType::U8 => write!(f, ".u8"),
-            MemType::I8 => write!(f, ".i8"),
-            MemType::U16 => write!(f, ".u16"),
-            MemType::I16 => write!(f, ".i16"),
-            MemType::B32 => write!(f, ".b32"),
-            MemType::B64 => write!(f, ".b64"),
-            MemType::B128 => write!(f, ".b128"),
-        }
-    }
-}
-
 #[allow(dead_code)]
-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Eq, Hash, PartialEq, ModifierDisplay, ModifierParse)]
 pub enum MemOrder {
     Constant,
     Weak,
+    #[modifier(prefix_name)]
     Strong(MemScope),
 }
 
-impl fmt::Display for MemOrder {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            MemOrder::Constant => write!(f, ".constant"),
-            MemOrder::Weak => write!(f, ".weak"),
-            MemOrder::Strong(scope) => write!(f, ".strong{}", scope),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Eq, Hash, PartialEq, ModifierDisplay, ModifierParse)]
 pub enum MemScope {
     CTA,
     GPU,
+    #[modifier("sys")]
     System,
 }
 
-impl fmt::Display for MemScope {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            MemScope::CTA => write!(f, ".cta"),
-            MemScope::GPU => write!(f, ".gpu"),
-            MemScope::System => write!(f, ".sys"),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Eq, Hash, PartialEq, ModifierDisplay, ModifierParse)]
 pub enum MemSpace {
+    #[modifier(prefix_name)]
     Global(MemAddrType),
     Local,
     Shared,
@@ -2390,46 +2552,29 @@ impl MemSpace {
     }
 }
 
-impl fmt::Display for MemSpace {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            MemSpace::Global(t) => write!(f, ".global{t}"),
-            MemSpace::Local => write!(f, ".local"),
-            MemSpace::Shared => write!(f, ".shared"),
-        }
-    }
-}
-
 #[allow(dead_code)]
-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Eq, Hash, PartialEq, ModifierDisplay, ModifierParse)]
 pub enum MemEvictionPriority {
+    #[modifier("ef")]
     First,
+    #[modifier(default)]
     Normal,
+    #[modifier("el")]
     Last,
+    #[modifier("lu")]
     LastUse,
+    #[modifier("eu")]
     Unchanged,
+    #[modifier("na")]
     NoAllocate,
-}
-
-impl fmt::Display for MemEvictionPriority {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            MemEvictionPriority::First => write!(f, ".ef"),
-            MemEvictionPriority::Normal => Ok(()),
-            MemEvictionPriority::Last => write!(f, ".el"),
-            MemEvictionPriority::LastUse => write!(f, ".lu"),
-            MemEvictionPriority::Unchanged => write!(f, ".eu"),
-            MemEvictionPriority::NoAllocate => write!(f, ".na"),
-        }
-    }
 }
 
 #[derive(Clone)]
 pub struct MemAccess {
-    pub mem_type: MemType,
     pub space: MemSpace,
     pub order: MemOrder,
     pub eviction_priority: MemEvictionPriority,
+    pub mem_type: MemType,
 }
 
 impl fmt::Display for MemAccess {
@@ -2442,8 +2587,30 @@ impl fmt::Display for MemAccess {
     }
 }
 
+#[cfg(test)]
+impl WithDefaultParser for MemAccess {
+    fn parse(input: &str) -> PResult<'_, Self> {
+        (
+            MemSpace::parse,
+            MemOrder::parse,
+            MemEvictionPriority::parse
+                .opt()
+                .map(|x| x.unwrap_or(MemEvictionPriority::Normal)),
+            MemType::parse,
+        )
+            .and()
+            .map(|(space, order, eviction_priority, mem_type)| MemAccess {
+                space,
+                order,
+                eviction_priority,
+                mem_type,
+            })
+            .parse(input)
+    }
+}
+
 #[allow(dead_code)]
-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Eq, Hash, PartialEq, ModifierDisplay, ModifierParse)]
 pub enum AtomType {
     F16x2,
     U32,
@@ -2489,30 +2656,18 @@ impl AtomType {
     }
 }
 
-impl fmt::Display for AtomType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            AtomType::F16x2 => write!(f, ".f16x2"),
-            AtomType::U32 => write!(f, ".u32"),
-            AtomType::I32 => write!(f, ".i32"),
-            AtomType::F32 => write!(f, ".f32"),
-            AtomType::U64 => write!(f, ".u64"),
-            AtomType::I64 => write!(f, ".i64"),
-            AtomType::F64 => write!(f, ".f64"),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Eq, Hash, PartialEq, ModifierDisplay, ModifierParse)]
 pub enum AtomCmpSrc {
     /// The cmpr value is passed as a separate source
+    #[modifier("cmpexch")]
     Separate,
     /// The cmpr value is packed in with the data with cmpr coming first
+    #[modifier("cmpexch.packed")]
     Packed,
 }
 
 #[allow(dead_code)]
-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Eq, Hash, PartialEq, ModifierDisplay, ModifierParse)]
 pub enum AtomOp {
     Add,
     Min,
@@ -2542,25 +2697,7 @@ impl AtomOp {
     }
 }
 
-impl fmt::Display for AtomOp {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            AtomOp::Add => write!(f, ".add"),
-            AtomOp::Min => write!(f, ".min"),
-            AtomOp::Max => write!(f, ".max"),
-            AtomOp::Inc => write!(f, ".inc"),
-            AtomOp::Dec => write!(f, ".dec"),
-            AtomOp::And => write!(f, ".and"),
-            AtomOp::Or => write!(f, ".or"),
-            AtomOp::Xor => write!(f, ".xor"),
-            AtomOp::Exch => write!(f, ".exch"),
-            AtomOp::CmpExch(AtomCmpSrc::Separate) => write!(f, ".cmpexch"),
-            AtomOp::CmpExch(AtomCmpSrc::Packed) => write!(f, ".cmpexch.packed"),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq, ModifierDisplay, ModifierParse)]
 pub enum InterpFreq {
     Pass,
     PassMulW,
@@ -2568,35 +2705,16 @@ pub enum InterpFreq {
     State,
 }
 
-impl fmt::Display for InterpFreq {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            InterpFreq::Pass => write!(f, ".pass"),
-            InterpFreq::PassMulW => write!(f, ".pass_mul_w"),
-            InterpFreq::Constant => write!(f, ".constant"),
-            InterpFreq::State => write!(f, ".state"),
-        }
-    }
-}
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq, ModifierDisplay, ModifierParse)]
 pub enum InterpLoc {
+    #[modifier(default)]
     Default,
     Centroid,
     Offset,
 }
 
-impl fmt::Display for InterpLoc {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            InterpLoc::Default => Ok(()),
-            InterpLoc::Centroid => write!(f, ".centroid"),
-            InterpLoc::Offset => write!(f, ".offset"),
-        }
-    }
-}
-
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpFAdd {
     #[dst_type(F32)]
     pub dst: Dst,
@@ -2604,28 +2722,18 @@ pub struct OpFAdd {
     #[src_type(F32)]
     pub srcs: [Src; 2],
 
+    #[modifier(".sat")]
     pub saturate: bool,
+    #[modifier(def = FRndMode::NearestEven)]
     pub rnd_mode: FRndMode,
+    #[modifier]
     pub ftz: bool,
 }
 
-impl DisplayOp for OpFAdd {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let sat = if self.saturate { ".sat" } else { "" };
-        write!(f, "fadd{sat}")?;
-        if self.rnd_mode != FRndMode::NearestEven {
-            write!(f, "{}", self.rnd_mode)?;
-        }
-        if self.ftz {
-            write!(f, ".ftz")?;
-        }
-        write!(f, " {} {}", self.srcs[0], self.srcs[1],)
-    }
-}
 impl_display_for_op!(OpFAdd);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpFFma {
     #[dst_type(F32)]
     pub dst: Dst,
@@ -2633,31 +2741,20 @@ pub struct OpFFma {
     #[src_type(F32)]
     pub srcs: [Src; 3],
 
+    #[modifier(".sat")]
     pub saturate: bool,
+    #[modifier(def = FRndMode::NearestEven)]
     pub rnd_mode: FRndMode,
+    #[modifier]
     pub ftz: bool,
+    #[modifier]
     pub dnz: bool,
 }
 
-impl DisplayOp for OpFFma {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let sat = if self.saturate { ".sat" } else { "" };
-        write!(f, "ffma{sat}")?;
-        if self.rnd_mode != FRndMode::NearestEven {
-            write!(f, "{}", self.rnd_mode)?;
-        }
-        if self.dnz {
-            write!(f, ".dnz")?;
-        } else if self.ftz {
-            write!(f, ".ftz")?;
-        }
-        write!(f, " {} {} {}", self.srcs[0], self.srcs[1], self.srcs[2])
-    }
-}
 impl_display_for_op!(OpFFma);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpFMnMx {
     #[dst_type(F32)]
     pub dst: Dst,
@@ -2668,23 +2765,14 @@ pub struct OpFMnMx {
     #[src_type(Pred)]
     pub min: Src,
 
+    #[modifier]
     pub ftz: bool,
 }
 
-impl DisplayOp for OpFMnMx {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let ftz = if self.ftz { ".ftz" } else { "" };
-        write!(
-            f,
-            "fmnmx{ftz} {} {} {}",
-            self.srcs[0], self.srcs[1], self.min
-        )
-    }
-}
 impl_display_for_op!(OpFMnMx);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpFMul {
     #[dst_type(F32)]
     pub dst: Dst,
@@ -2692,111 +2780,77 @@ pub struct OpFMul {
     #[src_type(F32)]
     pub srcs: [Src; 2],
 
+    #[modifier(".sat")]
     pub saturate: bool,
+    #[modifier(def = FRndMode::NearestEven)]
     pub rnd_mode: FRndMode,
+    #[modifier]
     pub ftz: bool,
+    #[modifier]
     pub dnz: bool,
 }
 
-impl DisplayOp for OpFMul {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let sat = if self.saturate { ".sat" } else { "" };
-        write!(f, "fmul{sat}")?;
-        if self.rnd_mode != FRndMode::NearestEven {
-            write!(f, "{}", self.rnd_mode)?;
-        }
-        if self.dnz {
-            write!(f, ".dnz")?;
-        } else if self.ftz {
-            write!(f, ".ftz")?;
-        }
-        write!(f, " {} {}", self.srcs[0], self.srcs[1],)
-    }
-}
 impl_display_for_op!(OpFMul);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpFSet {
     #[dst_type(F32)]
     pub dst: Dst,
 
+    #[modifier]
     pub cmp_op: FloatCmpOp,
 
     #[src_type(F32)]
     pub srcs: [Src; 2],
 
+    #[modifier]
     pub ftz: bool,
 }
 
-impl DisplayOp for OpFSet {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let ftz = if self.ftz { ".ftz" } else { "" };
-        write!(
-            f,
-            "fset{}{ftz} {} {}",
-            self.cmp_op, self.srcs[0], self.srcs[1]
-        )
-    }
-}
 impl_display_for_op!(OpFSet);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpFSetP {
     #[dst_type(Pred)]
     pub dst: Dst,
 
-    pub set_op: PredSetOp,
+    #[modifier]
     pub cmp_op: FloatCmpOp,
+    #[modifier]
+    pub ftz: bool,
+
+    #[modifier(def = PredSetOp::Or, show_if = !self.set_op.is_trivial(&self.accum))]
+    pub set_op: PredSetOp,
 
     #[src_type(F32)]
     pub srcs: [Src; 2],
 
     #[src_type(Pred)]
+    #[op_format(def = Src::new_imm_bool(false), show_if = !self.set_op.is_trivial(&self.accum))]
     pub accum: Src,
-
-    pub ftz: bool,
 }
 
-impl DisplayOp for OpFSetP {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let ftz = if self.ftz { ".ftz" } else { "" };
-        write!(f, "fsetp{}{ftz}", self.cmp_op)?;
-        if !self.set_op.is_trivial(&self.accum) {
-            write!(f, "{}", self.set_op)?;
-        }
-        write!(f, " {} {}", self.srcs[0], self.srcs[1])?;
-        if !self.set_op.is_trivial(&self.accum) {
-            write!(f, " {}", self.accum)?;
-        }
-        Ok(())
-    }
-}
 impl_display_for_op!(OpFSetP);
 
 #[allow(dead_code)]
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq, EnumDisplay, EnumParse)]
 pub enum FSwzAddOp {
     Add,
+    #[format("subr")]
     SubRight,
+    #[format("sub")]
     SubLeft,
+    #[format("mov2")]
     MoveLeft,
 }
 
-impl fmt::Display for FSwzAddOp {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            FSwzAddOp::Add => write!(f, "add"),
-            FSwzAddOp::SubRight => write!(f, "subr"),
-            FSwzAddOp::SubLeft => write!(f, "sub"),
-            FSwzAddOp::MoveLeft => write!(f, "mov2"),
-        }
-    }
-}
-
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
+#[display_op(
+    format = "fswzadd {srcs[0]} {srcs[1]} [{ops[0]}, {ops[1]}, {ops[2]}, {ops[3]}]"
+)]
 pub struct OpFSwzAdd {
     #[dst_type(F32)]
     pub dst: Dst,
@@ -2804,73 +2858,44 @@ pub struct OpFSwzAdd {
     #[src_type(GPR)]
     pub srcs: [Src; 2],
 
+    #[modifier(def = FRndMode::NearestEven)]
     pub rnd_mode: FRndMode,
+    #[modifier]
     pub ftz: bool,
 
+    #[parameter]
     pub ops: [FSwzAddOp; 4],
 }
 
-impl DisplayOp for OpFSwzAdd {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "fswzadd",)?;
-        if self.rnd_mode != FRndMode::NearestEven {
-            write!(f, "{}", self.rnd_mode)?;
-        }
-        if self.ftz {
-            write!(f, ".ftz")?;
-        }
-        write!(
-            f,
-            " {} {} [{}, {}, {}, {}]",
-            self.srcs[0],
-            self.srcs[1],
-            self.ops[0],
-            self.ops[1],
-            self.ops[2],
-            self.ops[3],
-        )
-    }
-}
 impl_display_for_op!(OpFSwzAdd);
 
+#[derive(ModifierDisplay, ModifierParse)]
 pub enum RroOp {
+    #[modifier("sincos")]
     SinCos,
     Exp2,
-}
-
-impl fmt::Display for RroOp {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            RroOp::SinCos => write!(f, ".sincos"),
-            RroOp::Exp2 => write!(f, ".exp2"),
-        }
-    }
 }
 
 /// MuFu range reduction operator
 ///
 /// Not available on SM70+
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpRro {
     #[dst_type(F32)]
     pub dst: Dst,
 
+    #[modifier]
     pub op: RroOp,
 
     #[src_type(F32)]
     pub src: Src,
 }
 
-impl DisplayOp for OpRro {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "rro{} {}", self.op, self.src)
-    }
-}
 impl_display_for_op!(OpRro);
 
 #[allow(dead_code)]
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq, ModifierDisplay, ModifierParse)]
 pub enum MuFuOp {
     Cos,
     Sin,
@@ -2884,44 +2909,24 @@ pub enum MuFuOp {
     Tanh,
 }
 
-impl fmt::Display for MuFuOp {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            MuFuOp::Cos => write!(f, "cos"),
-            MuFuOp::Sin => write!(f, "sin"),
-            MuFuOp::Exp2 => write!(f, "exp2"),
-            MuFuOp::Log2 => write!(f, "log2"),
-            MuFuOp::Rcp => write!(f, "rcp"),
-            MuFuOp::Rsq => write!(f, "rsq"),
-            MuFuOp::Rcp64H => write!(f, "rcp64h"),
-            MuFuOp::Rsq64H => write!(f, "rsq64h"),
-            MuFuOp::Sqrt => write!(f, "sqrt"),
-            MuFuOp::Tanh => write!(f, "tanh"),
-        }
-    }
-}
-
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
+#[display_op(format = "mufu.")]
 pub struct OpMuFu {
     #[dst_type(F32)]
     pub dst: Dst,
 
+    #[modifier]
     pub op: MuFuOp,
 
     #[src_type(F32)]
     pub src: Src,
 }
 
-impl DisplayOp for OpMuFu {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "mufu.{} {}", self.op, self.src)
-    }
-}
 impl_display_for_op!(OpMuFu);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpDAdd {
     #[dst_type(F64)]
     pub dst: Dst,
@@ -2929,22 +2934,14 @@ pub struct OpDAdd {
     #[src_type(F64)]
     pub srcs: [Src; 2],
 
+    #[modifier(def = FRndMode::NearestEven)]
     pub rnd_mode: FRndMode,
 }
 
-impl DisplayOp for OpDAdd {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "dadd")?;
-        if self.rnd_mode != FRndMode::NearestEven {
-            write!(f, "{}", self.rnd_mode)?;
-        }
-        write!(f, " {} {}", self.srcs[0], self.srcs[1],)
-    }
-}
 impl_display_for_op!(OpDAdd);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpDMul {
     #[dst_type(F64)]
     pub dst: Dst,
@@ -2952,22 +2949,14 @@ pub struct OpDMul {
     #[src_type(F64)]
     pub srcs: [Src; 2],
 
+    #[modifier(def = FRndMode::NearestEven)]
     pub rnd_mode: FRndMode,
 }
 
-impl DisplayOp for OpDMul {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "dmul")?;
-        if self.rnd_mode != FRndMode::NearestEven {
-            write!(f, "{}", self.rnd_mode)?;
-        }
-        write!(f, " {} {}", self.srcs[0], self.srcs[1],)
-    }
-}
 impl_display_for_op!(OpDMul);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpDFma {
     #[dst_type(F64)]
     pub dst: Dst,
@@ -2975,22 +2964,14 @@ pub struct OpDFma {
     #[src_type(F64)]
     pub srcs: [Src; 3],
 
+    #[modifier(def = FRndMode::NearestEven)]
     pub rnd_mode: FRndMode,
 }
 
-impl DisplayOp for OpDFma {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "dfma")?;
-        if self.rnd_mode != FRndMode::NearestEven {
-            write!(f, "{}", self.rnd_mode)?;
-        }
-        write!(f, " {} {} {}", self.srcs[0], self.srcs[1], self.srcs[2])
-    }
-}
 impl_display_for_op!(OpDFma);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpDMnMx {
     #[dst_type(F64)]
     pub dst: Dst,
@@ -3002,46 +2983,31 @@ pub struct OpDMnMx {
     pub min: Src,
 }
 
-impl DisplayOp for OpDMnMx {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "dmnmx {} {} {}", self.srcs[0], self.srcs[1], self.min)
-    }
-}
 impl_display_for_op!(OpDMnMx);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpDSetP {
     #[dst_type(Pred)]
     pub dst: Dst,
 
-    pub set_op: PredSetOp,
+    #[modifier]
     pub cmp_op: FloatCmpOp,
+    #[modifier(def = PredSetOp::Or, show_if = !self.set_op.is_trivial(&self.accum))]
+    pub set_op: PredSetOp,
 
     #[src_type(F64)]
     pub srcs: [Src; 2],
 
     #[src_type(Pred)]
+    #[op_format(def = Src::new_imm_bool(false), show_if = !self.set_op.is_trivial(&self.accum))]
     pub accum: Src,
 }
 
-impl DisplayOp for OpDSetP {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "dsetp{}", self.cmp_op)?;
-        if !self.set_op.is_trivial(&self.accum) {
-            write!(f, "{}", self.set_op)?;
-        }
-        write!(f, " {} {}", self.srcs[0], self.srcs[1])?;
-        if !self.set_op.is_trivial(&self.accum) {
-            write!(f, " {}", self.accum)?;
-        }
-        Ok(())
-    }
-}
 impl_display_for_op!(OpDSetP);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpHAdd2 {
     #[dst_type(F16v2)]
     pub dst: Dst,
@@ -3049,100 +3015,74 @@ pub struct OpHAdd2 {
     #[src_type(F16v2)]
     pub srcs: [Src; 2],
 
+    #[modifier(".sat")]
     pub saturate: bool,
+    #[modifier(".ftz")]
     pub ftz: bool,
+    #[modifier(".f32")]
     pub f32: bool,
 }
 
-impl DisplayOp for OpHAdd2 {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let sat = if self.saturate { ".sat" } else { "" };
-        let f32 = if self.f32 { ".f32" } else { "" };
-        write!(f, "hadd2{sat}{f32}")?;
-        if self.ftz {
-            write!(f, ".ftz")?;
-        }
-        write!(f, " {} {}", self.srcs[0], self.srcs[1])
-    }
-}
 impl_display_for_op!(OpHAdd2);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpHSet2 {
     #[dst_type(F16v2)]
     pub dst: Dst,
 
-    pub set_op: PredSetOp,
+    #[modifier]
     pub cmp_op: FloatCmpOp,
+    #[modifier]
+    pub ftz: bool,
+
+    #[modifier(def = PredSetOp::Or, show_if = !self.set_op.is_trivial(&self.accum))]
+    pub set_op: PredSetOp,
 
     #[src_type(F16v2)]
     pub srcs: [Src; 2],
 
     #[src_type(Pred)]
+    #[op_format(def = Src::new_imm_bool(false), show_if = !self.set_op.is_trivial(&self.accum))]
     pub accum: Src,
-
-    pub ftz: bool,
 }
 
-impl DisplayOp for OpHSet2 {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let ftz = if self.ftz { ".ftz" } else { "" };
-        write!(f, "hset2{}{ftz}", self.cmp_op)?;
-        if !self.set_op.is_trivial(&self.accum) {
-            write!(f, "{}", self.set_op)?;
-        }
-        write!(f, " {} {}", self.srcs[0], self.srcs[1])?;
-        if !self.set_op.is_trivial(&self.accum) {
-            write!(f, " {}", self.accum)?;
-        }
-        Ok(())
-    }
-}
 impl_display_for_op!(OpHSet2);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpHSetP2 {
     #[dst_type(Pred)]
     pub dsts: [Dst; 2],
 
-    pub set_op: PredSetOp,
+    #[modifier]
     pub cmp_op: FloatCmpOp,
 
-    #[src_type(F16v2)]
-    pub srcs: [Src; 2],
-
-    #[src_type(Pred)]
-    pub accum: Src,
-
+    #[modifier]
     pub ftz: bool,
 
     // When not set, each dsts get the result of each lanes.
     // When set, the first dst gets the result of both lanes (res0 && res1)
     // and the second dst gets the negation !(res0 && res1)
     // before applying the accumulator.
+    #[modifier(".horiz")]
     pub horizontal: bool,
+
+    #[modifier(def = PredSetOp::Or, show_if = !self.set_op.is_trivial(&self.accum))]
+    pub set_op: PredSetOp,
+
+    #[src_type(F16v2)]
+    pub srcs: [Src; 2],
+
+    #[src_type(Pred)]
+    #[op_format(def = Src::new_imm_bool(false), show_if = !self.set_op.is_trivial(&self.accum))]
+    pub accum: Src,
 }
 
-impl DisplayOp for OpHSetP2 {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let ftz = if self.ftz { ".ftz" } else { "" };
-        write!(f, "hsetp2{}{ftz}", self.cmp_op)?;
-        if !self.set_op.is_trivial(&self.accum) {
-            write!(f, "{}", self.set_op)?;
-        }
-        write!(f, " {} {}", self.srcs[0], self.srcs[1])?;
-        if !self.set_op.is_trivial(&self.accum) {
-            write!(f, " {}", self.accum)?;
-        }
-        Ok(())
-    }
-}
 impl_display_for_op!(OpHSetP2);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpHMul2 {
     #[dst_type(F16v2)]
     pub dst: Dst,
@@ -3150,27 +3090,18 @@ pub struct OpHMul2 {
     #[src_type(F16v2)]
     pub srcs: [Src; 2],
 
+    #[modifier(".sat")]
     pub saturate: bool,
+    #[modifier]
     pub ftz: bool,
+    #[modifier]
     pub dnz: bool,
 }
 
-impl DisplayOp for OpHMul2 {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let sat = if self.saturate { ".sat" } else { "" };
-        write!(f, "hmul2{sat}")?;
-        if self.dnz {
-            write!(f, ".dnz")?;
-        } else if self.ftz {
-            write!(f, ".ftz")?;
-        }
-        write!(f, " {} {}", self.srcs[0], self.srcs[1])
-    }
-}
 impl_display_for_op!(OpHMul2);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpHFma2 {
     #[dst_type(F16v2)]
     pub dst: Dst,
@@ -3178,29 +3109,20 @@ pub struct OpHFma2 {
     #[src_type(F16v2)]
     pub srcs: [Src; 3],
 
+    #[modifier(".sat")]
     pub saturate: bool,
+    #[modifier]
     pub ftz: bool,
+    #[modifier]
     pub dnz: bool,
+    #[modifier]
     pub f32: bool,
 }
 
-impl DisplayOp for OpHFma2 {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let sat = if self.saturate { ".sat" } else { "" };
-        let f32 = if self.f32 { ".f32" } else { "" };
-        write!(f, "hfma2{sat}{f32}")?;
-        if self.dnz {
-            write!(f, ".dnz")?;
-        } else if self.ftz {
-            write!(f, ".ftz")?;
-        }
-        write!(f, " {} {} {}", self.srcs[0], self.srcs[1], self.srcs[2])
-    }
-}
 impl_display_for_op!(OpHFma2);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpHMnMx2 {
     #[dst_type(F16v2)]
     pub dst: Dst,
@@ -3211,23 +3133,14 @@ pub struct OpHMnMx2 {
     #[src_type(Pred)]
     pub min: Src,
 
+    #[modifier]
     pub ftz: bool,
 }
 
-impl DisplayOp for OpHMnMx2 {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let ftz = if self.ftz { ".ftz" } else { "" };
-        write!(
-            f,
-            "hmnmx2{ftz} {} {} {}",
-            self.srcs[0], self.srcs[1], self.min
-        )
-    }
-}
 impl_display_for_op!(OpHMnMx2);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpBMsk {
     #[dst_type(GPR)]
     pub dst: Dst,
@@ -3238,19 +3151,14 @@ pub struct OpBMsk {
     #[src_type(ALU)]
     pub width: Src,
 
+    #[modifier(".wrap", ".clamp")]
     pub wrap: bool,
 }
 
-impl DisplayOp for OpBMsk {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let wrap = if self.wrap { ".wrap" } else { ".clamp" };
-        write!(f, "bmsk{} {} {}", wrap, self.pos, self.width)
-    }
-}
 impl_display_for_op!(OpBMsk);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpBRev {
     #[dst_type(GPR)]
     pub dst: Dst,
@@ -3259,17 +3167,12 @@ pub struct OpBRev {
     pub src: Src,
 }
 
-impl DisplayOp for OpBRev {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "brev {}", self.src)
-    }
-}
 impl_display_for_op!(OpBRev);
 
 /// Bitfield extract. Extracts all bits from `base` starting at `offset` into
 /// `dst`.
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpBfe {
     /// Where to insert the bits.
     #[dst_type(GPR)]
@@ -3291,28 +3194,18 @@ pub struct OpBfe {
     pub range: Src,
 
     /// Whether the output is signed
+    #[modifier(".s")]
     pub signed: bool,
 
     /// Whether to reverse the bits before inserting them into `dst`.
+    #[modifier(".rev")]
     pub reverse: bool,
 }
 
-impl DisplayOp for OpBfe {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "bfe")?;
-        if self.signed {
-            write!(f, ".s")?;
-        }
-        if self.reverse {
-            write!(f, ".rev")?;
-        }
-        write!(f, " {} {}", self.base, self.range,)
-    }
-}
 impl_display_for_op!(OpBfe);
 
 #[repr(C)]
-#[derive(Clone, SrcsAsSlice, DstsAsSlice)]
+#[derive(Clone, SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpFlo {
     #[dst_type(GPR)]
     pub dst: Dst,
@@ -3320,8 +3213,10 @@ pub struct OpFlo {
     #[src_type(ALU)]
     pub src: Src,
 
-    pub signed: bool,
+    #[modifier(".samt")]
     pub return_shift_amount: bool,
+    #[modifier(".s")]
+    pub signed: bool,
 }
 
 impl Foldable for OpFlo {
@@ -3341,19 +3236,10 @@ impl Foldable for OpFlo {
     }
 }
 
-impl DisplayOp for OpFlo {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "flo")?;
-        if self.return_shift_amount {
-            write!(f, ".samt")?;
-        }
-        write!(f, " {}", self.src)
-    }
-}
 impl_display_for_op!(OpFlo);
 
 #[repr(C)]
-#[derive(Clone, SrcsAsSlice, DstsAsSlice)]
+#[derive(Clone, SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpIAbs {
     #[dst_type(GPR)]
     pub dst: Dst,
@@ -3370,16 +3256,11 @@ impl Foldable for OpIAbs {
     }
 }
 
-impl DisplayOp for OpIAbs {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "iabs {}", self.src)
-    }
-}
 impl_display_for_op!(OpIAbs);
 
 /// Only used on SM50
 #[repr(C)]
-#[derive(Clone, SrcsAsSlice, DstsAsSlice)]
+#[derive(Clone, SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpIAdd2 {
     #[dst_type(GPR)]
     pub dst: Dst,
@@ -3413,15 +3294,10 @@ impl Foldable for OpIAdd2 {
     }
 }
 
-impl DisplayOp for OpIAdd2 {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "iadd2 {} {}", self.srcs[0], self.srcs[1])
-    }
-}
-
 /// Only used on SM50
 #[repr(C)]
-#[derive(Clone, SrcsAsSlice, DstsAsSlice)]
+#[derive(Clone, SrcsAsSlice, DstsAsSlice, DisplayOp)]
+#[display_op(format = "iadd2.x")]
 pub struct OpIAdd2X {
     #[dst_type(GPR)]
     pub dst: Dst,
@@ -3431,6 +3307,7 @@ pub struct OpIAdd2X {
     #[src_type(B32)]
     pub srcs: [Src; 2],
     #[src_type(Carry)]
+    #[op_format(default = Src::new_zero())]
     pub carry_in: Src,
 }
 
@@ -3449,18 +3326,8 @@ impl Foldable for OpIAdd2X {
     }
 }
 
-impl DisplayOp for OpIAdd2X {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "iadd2.x {} {}", self.srcs[0], self.srcs[1])?;
-        if !self.carry_in.is_zero() {
-            write!(f, " {}", self.carry_in)?;
-        }
-        Ok(())
-    }
-}
-
 #[repr(C)]
-#[derive(Clone, SrcsAsSlice, DstsAsSlice)]
+#[derive(Clone, SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpIAdd3 {
     #[dst_type(GPR)]
     pub dst: Dst,
@@ -3497,19 +3364,10 @@ impl Foldable for OpIAdd3 {
     }
 }
 
-impl DisplayOp for OpIAdd3 {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "iadd3 {} {} {}",
-            self.srcs[0], self.srcs[1], self.srcs[2],
-        )
-    }
-}
 impl_display_for_op!(OpIAdd3);
 
 #[repr(C)]
-#[derive(Clone, SrcsAsSlice, DstsAsSlice)]
+#[derive(Clone, SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpIAdd3X {
     #[dst_type(GPR)]
     pub dst: Dst,
@@ -3551,50 +3409,25 @@ impl Foldable for OpIAdd3X {
     }
 }
 
-impl DisplayOp for OpIAdd3X {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "iadd3.x {} {} {} {} {}",
-            self.srcs[0],
-            self.srcs[1],
-            self.srcs[2],
-            self.carry[0],
-            self.carry[1]
-        )
-    }
-}
 impl_display_for_op!(OpIAdd3X);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpIDp4 {
     #[dst_type(GPR)]
     pub dst: Dst,
 
+    #[modifier]
     pub src_types: [IntType; 2],
 
     #[src_type(I32)]
     pub srcs: [Src; 3],
 }
 
-impl DisplayOp for OpIDp4 {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "idp4{}{} {} {} {}",
-            self.src_types[0],
-            self.src_types[1],
-            self.srcs[0],
-            self.srcs[1],
-            self.srcs[2],
-        )
-    }
-}
 impl_display_for_op!(OpIDp4);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpIMad {
     #[dst_type(GPR)]
     pub dst: Dst,
@@ -3602,19 +3435,15 @@ pub struct OpIMad {
     #[src_type(ALU)]
     pub srcs: [Src; 3],
 
+    #[modifier(".s")]
     pub signed: bool,
 }
 
-impl DisplayOp for OpIMad {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "imad {} {} {}", self.srcs[0], self.srcs[1], self.srcs[2],)
-    }
-}
 impl_display_for_op!(OpIMad);
 
 /// Only used on SM50
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpIMul {
     #[dst_type(GPR)]
     pub dst: Dst,
@@ -3622,29 +3451,14 @@ pub struct OpIMul {
     #[src_type(ALU)]
     pub srcs: [Src; 2],
 
-    pub signed: [bool; 2],
+    #[modifier]
     pub high: bool,
-}
-
-impl DisplayOp for OpIMul {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "imul")?;
-        if self.high {
-            write!(f, ".hi")?;
-        }
-        let src_type = |signed| if signed { ".s32" } else { ".u32" };
-        write!(
-            f,
-            "{}{}",
-            src_type(self.signed[0]),
-            src_type(self.signed[1])
-        )?;
-        write!(f, " {} {}", self.srcs[0], self.srcs[1])
-    }
+    #[modifier(".s32", ".u32")]
+    pub signed: [bool; 2],
 }
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpIMad64 {
     #[dst_type(Vec)]
     pub dst: Dst,
@@ -3652,26 +3466,19 @@ pub struct OpIMad64 {
     #[src_type(ALU)]
     pub srcs: [Src; 3],
 
+    #[modifier(".s")]
     pub signed: bool,
 }
 
-impl DisplayOp for OpIMad64 {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "imad64 {} {} {}",
-            self.srcs[0], self.srcs[1], self.srcs[2],
-        )
-    }
-}
 impl_display_for_op!(OpIMad64);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpIMnMx {
     #[dst_type(GPR)]
     pub dst: Dst,
 
+    #[modifier]
     pub cmp_type: IntCmpType,
 
     #[src_type(ALU)]
@@ -3681,35 +3488,32 @@ pub struct OpIMnMx {
     pub min: Src,
 }
 
-impl DisplayOp for OpIMnMx {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "imnmx{} {} {} {}",
-            self.cmp_type, self.srcs[0], self.srcs[1], self.min
-        )
-    }
-}
 impl_display_for_op!(OpIMnMx);
 
 #[repr(C)]
-#[derive(Clone, SrcsAsSlice, DstsAsSlice)]
+#[derive(Clone, SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpISetP {
     #[dst_type(Pred)]
     pub dst: Dst,
 
-    pub set_op: PredSetOp,
+    #[modifier]
     pub cmp_op: IntCmpOp,
+    #[modifier]
     pub cmp_type: IntCmpType,
+    #[modifier(def = PredSetOp::Or, show_if = !self.set_op.is_trivial(&self.accum))]
+    pub set_op: PredSetOp,
+    #[modifier]
     pub ex: bool,
 
     #[src_type(ALU)]
     pub srcs: [Src; 2],
 
     #[src_type(Pred)]
+    #[op_format(def = Src::new_imm_bool(false), show_if = !self.set_op.is_trivial(&self.accum))]
     pub accum: Src,
 
     #[src_type(Pred)]
+    #[op_format(def = Src::new_imm_bool(false), show_if = self.ex)]
     pub low_cmp: Src,
 }
 
@@ -3758,25 +3562,6 @@ impl Foldable for OpISetP {
     }
 }
 
-impl DisplayOp for OpISetP {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "isetp{}{}", self.cmp_op, self.cmp_type)?;
-        if !self.set_op.is_trivial(&self.accum) {
-            write!(f, "{}", self.set_op)?;
-        }
-        if self.ex {
-            write!(f, ".ex")?;
-        }
-        write!(f, " {} {}", self.srcs[0], self.srcs[1])?;
-        if !self.set_op.is_trivial(&self.accum) {
-            write!(f, " {}", self.accum)?;
-        }
-        if self.ex {
-            write!(f, " {}", self.low_cmp)?;
-        }
-        Ok(())
-    }
-}
 impl_display_for_op!(OpISetP);
 
 #[repr(C)]
@@ -3846,11 +3631,69 @@ impl DisplayOp for OpLea {
         if self.dst_high {
             write!(f, ".hi")?;
         }
-        write!(f, " {} {} {}", self.a, self.shift, self.b)?;
+        let imod = if self.intermediate_mod.is_ineg() {
+            "-"
+        } else {
+            ""
+        };
+        write!(f, " {}({} << {}) + {}", imod, self.a, self.shift, self.b)?;
         if self.dst_high {
             write!(f, " {}", self.a_high)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+impl WithDefaultParser for OpLea {
+    fn parse(input: &str) -> PResult<'_, Self> {
+        let dsts = Dst::parse_list;
+        let modf = tag(".hi").opt().map(|x| x.is_some());
+        let lea = (
+            tag("-").opt().map(|x| {
+                if x.is_some() {
+                    SrcMod::INeg
+                } else {
+                    SrcMod::None
+                }
+            }),
+            delimited(
+                fuzzy_tag("( "),
+                (Src::parse(SrcType::ALU), tag("<<").ws(), u8::parse).and(),
+                fuzzy_tag(" )"),
+            ),
+            preceded(tag("+").ws(), Src::parse(SrcType::I32)),
+            Src::parse(SrcType::ALU)
+                .ws()
+                .opt()
+                .map(|x| x.unwrap_or(Src::new_zero())),
+        )
+            .and();
+        let complete =
+            dsts.and(preceded_unique(tag("lea"), modf.and(lea.ws())));
+        complete
+            .and_then_unrecoverable(
+                |(
+                    dsts,
+                    (dst_high, (intermediate_mod, (a, _, shift), b, a_high)),
+                )| {
+                    let [dst, overflow] = Dst::validate_parsed(
+                        dsts,
+                        &[DstType::GPR, DstType::Pred],
+                    )?;
+                    Ok(OpLea {
+                        dst,
+                        overflow,
+                        a,
+                        b,
+                        a_high,
+                        shift,
+                        dst_high,
+                        intermediate_mod,
+                    })
+                },
+            )
+            .parse(input)
     }
 }
 impl_display_for_op!(OpLea);
@@ -3925,7 +3768,12 @@ impl DisplayOp for OpLeaX {
         if self.dst_high {
             write!(f, ".hi")?;
         }
-        write!(f, " {} {} {}", self.a, self.shift, self.b)?;
+        let imod = if self.intermediate_mod.is_ineg() {
+            "-"
+        } else {
+            ""
+        };
+        write!(f, " {}({} << {}) + {}", imod, self.a, self.shift, self.b)?;
         if self.dst_high {
             write!(f, " {}", self.a_high)?;
         }
@@ -3933,10 +3781,68 @@ impl DisplayOp for OpLeaX {
         Ok(())
     }
 }
+
+#[cfg(test)]
+impl WithDefaultParser for OpLeaX {
+    fn parse(input: &str) -> PResult<'_, Self> {
+        let dsts = Dst::parse_list;
+        let modf = tag(".hi").opt().map(|x| x.is_some());
+        let lea = (
+            tag("-").opt().map(|x| {
+                if x.is_some() {
+                    SrcMod::INeg
+                } else {
+                    SrcMod::None
+                }
+            }),
+            delimited(
+                fuzzy_tag("( "),
+                (Src::parse(SrcType::ALU), tag("<<").ws(), u8::parse).and(),
+                fuzzy_tag(" )"),
+            ),
+            preceded(tag("+").ws(), Src::parse(SrcType::I32)),
+            Src::parse(SrcType::ALU)
+                .ws()
+                .opt()
+                .map(|x| x.unwrap_or(Src::new_zero())),
+            Src::parse(SrcType::Pred).ws(),
+        )
+            .and();
+        let complete =
+            dsts.and(preceded_unique(tag("lea.x"), modf.and(lea.ws())));
+        complete
+            .and_then_unrecoverable(
+                |(
+                    dsts,
+                    (
+                        dst_high,
+                        (intermediate_mod, (a, _, shift), b, a_high, carry),
+                    ),
+                )| {
+                    let [dst, overflow] = Dst::validate_parsed(
+                        dsts,
+                        &[DstType::GPR, DstType::Pred],
+                    )?;
+                    Ok(OpLeaX {
+                        dst,
+                        overflow,
+                        a,
+                        b,
+                        a_high,
+                        carry,
+                        shift,
+                        dst_high,
+                        intermediate_mod,
+                    })
+                },
+            )
+            .parse(input)
+    }
+}
 impl_display_for_op!(OpLeaX);
 
 #[repr(C)]
-#[derive(Clone, SrcsAsSlice, DstsAsSlice)]
+#[derive(Clone, SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpLop2 {
     #[dst_type(GPR)]
     pub dst: Dst,
@@ -3944,13 +3850,8 @@ pub struct OpLop2 {
     #[src_type(B32)]
     pub srcs: [Src; 2],
 
+    #[modifier]
     pub op: LogicOp2,
-}
-
-impl DisplayOp for OpLop2 {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "lop2.{} {} {}", self.op, self.srcs[0], self.srcs[1],)
-    }
 }
 
 impl Foldable for OpLop2 {
@@ -3970,7 +3871,7 @@ impl Foldable for OpLop2 {
 }
 
 #[repr(C)]
-#[derive(Clone, SrcsAsSlice, DstsAsSlice)]
+#[derive(Clone, SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpLop3 {
     #[dst_type(GPR)]
     pub dst: Dst,
@@ -3978,6 +3879,7 @@ pub struct OpLop3 {
     #[src_type(ALU)]
     pub srcs: [Src; 3],
 
+    #[modifier]
     pub op: LogicOp3,
 }
 
@@ -3993,18 +3895,9 @@ impl Foldable for OpLop3 {
     }
 }
 
-impl DisplayOp for OpLop3 {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "lop3.{} {} {} {}",
-            self.op, self.srcs[0], self.srcs[1], self.srcs[2],
-        )
-    }
-}
 impl_display_for_op!(OpLop3);
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq, ModifierDisplay, ModifierParse)]
 pub enum ShflOp {
     Idx,
     Up,
@@ -4012,19 +3905,8 @@ pub enum ShflOp {
     Bfly,
 }
 
-impl fmt::Display for ShflOp {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ShflOp::Idx => write!(f, "idx"),
-            ShflOp::Up => write!(f, "up"),
-            ShflOp::Down => write!(f, "down"),
-            ShflOp::Bfly => write!(f, "bfly"),
-        }
-    }
-}
-
 #[repr(C)]
-#[derive(Clone, SrcsAsSlice, DstsAsSlice)]
+#[derive(Clone, SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpShf {
     #[dst_type(GPR)]
     pub dst: Dst,
@@ -4038,9 +3920,13 @@ pub struct OpShf {
     #[src_type(ALU)]
     pub shift: Src,
 
+    #[modifier(".r", ".l")]
     pub right: bool,
+    #[modifier(".w")]
     pub wrap: bool,
+    #[modifier]
     pub data_type: IntType,
+    #[modifier(".hi")]
     pub dst_high: bool,
 }
 
@@ -4091,29 +3977,11 @@ impl Foldable for OpShf {
     }
 }
 
-impl DisplayOp for OpShf {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "shf")?;
-        if self.right {
-            write!(f, ".r")?;
-        } else {
-            write!(f, ".l")?;
-        }
-        if self.wrap {
-            write!(f, ".w")?;
-        }
-        write!(f, "{}", self.data_type)?;
-        if self.dst_high {
-            write!(f, ".hi")?;
-        }
-        write!(f, " {} {} {}", self.low, self.high, self.shift)
-    }
-}
 impl_display_for_op!(OpShf);
 
 /// Only used on SM50
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpShl {
     #[dst_type(GPR)]
     pub dst: Dst,
@@ -4124,22 +3992,13 @@ pub struct OpShl {
     #[src_type(ALU)]
     pub shift: Src,
 
+    #[modifier(".w")]
     pub wrap: bool,
-}
-
-impl DisplayOp for OpShl {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "shl")?;
-        if self.wrap {
-            write!(f, ".w")?;
-        }
-        write!(f, " {} {}", self.src, self.shift)
-    }
 }
 
 /// Only used on SM50
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpShr {
     #[dst_type(GPR)]
     pub dst: Dst,
@@ -4150,40 +4009,37 @@ pub struct OpShr {
     #[src_type(ALU)]
     pub shift: Src,
 
+    #[modifier(".w")]
     pub wrap: bool,
+    #[modifier("", ".u32")]
     pub signed: bool,
 }
 
-impl DisplayOp for OpShr {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "shr")?;
-        if self.wrap {
-            write!(f, ".w")?;
-        }
-        if !self.signed {
-            write!(f, ".u32")?;
-        }
-        write!(f, " {} {}", self.src, self.shift)
-    }
-}
-
 #[repr(C)]
+#[derive(DisplayOp)]
 pub struct OpF2F {
     pub dst: Dst,
     pub src: Src,
 
-    pub src_type: FloatType,
-    pub dst_type: FloatType,
-    pub rnd_mode: FRndMode,
+    #[modifier]
     pub ftz: bool,
     /// For 16-bit up-conversions, take the high 16 bits of the source register.
     /// For 16-bit down-conversions, place the result into the upper 16 bits of
     /// the destination register
+    #[modifier(".hi")]
     pub high: bool,
     /// Round to the nearest integer rather than nearest float
     ///
     /// Not available on SM70+
+    #[modifier("int")]
     pub integer_rnd: bool,
+
+    #[modifier]
+    pub dst_type: FloatType,
+    #[modifier]
+    pub src_type: FloatType,
+    #[modifier]
+    pub rnd_mode: FRndMode,
 }
 
 impl AsSlice<Src> for OpF2F {
@@ -4227,27 +4083,11 @@ impl AsSlice<Dst> for OpF2F {
         DstTypeList::Uniform(dst_type)
     }
 }
-
-impl DisplayOp for OpF2F {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "f2f")?;
-        if self.ftz {
-            write!(f, ".ftz")?;
-        }
-        if self.integer_rnd {
-            write!(f, ".int")?;
-        }
-        write!(
-            f,
-            "{}{}{} {}",
-            self.dst_type, self.src_type, self.rnd_mode, self.src,
-        )
-    }
-}
 impl_display_for_op!(OpF2F);
 
 #[repr(C)]
-#[derive(DstsAsSlice, SrcsAsSlice)]
+#[derive(DstsAsSlice, SrcsAsSlice, DisplayOp)]
+#[display_op(format = "f2fp.pack_ab")]
 pub struct OpF2FP {
     #[dst_type(GPR)]
     pub dst: Dst,
@@ -4255,31 +4095,26 @@ pub struct OpF2FP {
     #[src_type(ALU)]
     pub srcs: [Src; 2],
 
+    #[modifier(def = FRndMode::NearestEven)]
     pub rnd_mode: FRndMode,
-}
-
-impl DisplayOp for OpF2FP {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "f2fp.pack_ab")?;
-        if self.rnd_mode != FRndMode::NearestEven {
-            write!(f, "{}", self.rnd_mode)?;
-        }
-        write!(f, " {}, {}", self.srcs[0], self.srcs[1],)
-    }
 }
 impl_display_for_op!(OpF2FP);
 
 #[repr(C)]
-#[derive(DstsAsSlice)]
+#[derive(DstsAsSlice, DisplayOp)]
 pub struct OpF2I {
     #[dst_type(GPR)]
     pub dst: Dst,
 
     pub src: Src,
 
-    pub src_type: FloatType,
+    #[modifier]
     pub dst_type: IntType,
+    #[modifier]
+    pub src_type: FloatType,
+    #[modifier]
     pub rnd_mode: FRndMode,
+    #[modifier]
     pub ftz: bool,
 }
 
@@ -4304,25 +4139,19 @@ impl AsSlice<Src> for OpF2I {
     }
 }
 
-impl DisplayOp for OpF2I {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let ftz = if self.ftz { ".ftz" } else { "" };
-        write!(
-            f,
-            "f2i{}{}{}{ftz} {}",
-            self.dst_type, self.src_type, self.rnd_mode, self.src,
-        )
-    }
-}
 impl_display_for_op!(OpF2I);
 
 #[repr(C)]
+#[derive(DisplayOp)]
 pub struct OpI2F {
     pub dst: Dst,
     pub src: Src,
 
+    #[modifier]
     pub dst_type: FloatType,
+    #[modifier]
     pub src_type: IntType,
+    #[modifier]
     pub rnd_mode: FRndMode,
 }
 
@@ -4367,20 +4196,11 @@ impl AsSlice<Dst> for OpI2F {
     }
 }
 
-impl DisplayOp for OpI2F {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "i2f{}{}{} {}",
-            self.dst_type, self.src_type, self.rnd_mode, self.src,
-        )
-    }
-}
 impl_display_for_op!(OpI2F);
 
 /// Not used on SM70+
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpI2I {
     #[dst_type(GPR)]
     pub dst: Dst,
@@ -4388,43 +4208,37 @@ pub struct OpI2I {
     #[src_type(ALU)]
     pub src: Src,
 
-    pub src_type: IntType,
-    pub dst_type: IntType,
-
+    #[modifier(".sat")]
     pub saturate: bool,
+
+    #[modifier]
+    pub dst_type: IntType,
+    #[modifier]
+    pub src_type: IntType,
+
+    #[modifier(at = src)]
     pub abs: bool,
+    #[modifier(at = src)]
     pub neg: bool,
 }
 
-impl DisplayOp for OpI2I {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "i2i")?;
-        if self.saturate {
-            write!(f, ".sat ")?;
-        }
-        write!(f, "{}{} {}", self.dst_type, self.src_type, self.src,)?;
-        if self.abs {
-            write!(f, ".abs")?;
-        }
-        if self.neg {
-            write!(f, ".neg")?;
-        }
-        Ok(())
-    }
-}
 impl_display_for_op!(OpI2I);
 
 #[repr(C)]
-#[derive(DstsAsSlice)]
+#[derive(DstsAsSlice, DisplayOp)]
 pub struct OpFRnd {
     #[dst_type(F32)]
     pub dst: Dst,
 
     pub src: Src,
 
+    #[modifier]
     pub dst_type: FloatType,
+    #[modifier]
     pub src_type: FloatType,
+    #[modifier]
     pub rnd_mode: FRndMode,
+    #[modifier]
     pub ftz: bool,
 }
 
@@ -4448,40 +4262,22 @@ impl AsSlice<Src> for OpFRnd {
         SrcTypeList::Uniform(src_type)
     }
 }
-
-impl DisplayOp for OpFRnd {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let ftz = if self.ftz { ".ftz" } else { "" };
-        write!(
-            f,
-            "frnd{}{}{}{ftz} {}",
-            self.dst_type, self.src_type, self.rnd_mode, self.src,
-        )
-    }
-}
 impl_display_for_op!(OpFRnd);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpMov {
+    // TODO: remove space
     #[dst_type(GPR)]
     pub dst: Dst,
 
+    #[parameter("[{:#x}]", default = 0xf)]
+    pub quad_lanes: u8,
+
     #[src_type(ALU)]
     pub src: Src,
-
-    pub quad_lanes: u8,
 }
 
-impl DisplayOp for OpMov {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.quad_lanes == 0xf {
-            write!(f, "mov {}", self.src)
-        } else {
-            write!(f, "mov[{:#x}] {}", self.quad_lanes, self.src)
-        }
-    }
-}
 impl_display_for_op!(OpMov);
 
 #[derive(Copy, Clone)]
@@ -4544,33 +4340,27 @@ impl PrmtSel {
 }
 
 #[allow(dead_code)]
-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Eq, Hash, PartialEq, ModifierDisplay, ModifierParse)]
 pub enum PrmtMode {
+    #[modifier(default)]
     Index,
+    #[modifier("f4e")]
     Forward4Extract,
+    #[modifier("b4e")]
     Backward4Extract,
+    #[modifier("rc8")]
     Replicate8,
+    #[modifier("ecl")]
     EdgeClampLeft,
+    #[modifier("ecr")]
     EdgeClampRight,
+    #[modifier("rc16")]
     Replicate16,
 }
 
-impl fmt::Display for PrmtMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            PrmtMode::Index => Ok(()),
-            PrmtMode::Forward4Extract => write!(f, ".f4e"),
-            PrmtMode::Backward4Extract => write!(f, ".b4e"),
-            PrmtMode::Replicate8 => write!(f, ".rc8"),
-            PrmtMode::EdgeClampLeft => write!(f, ".ecl"),
-            PrmtMode::EdgeClampRight => write!(f, ".ecl"),
-            PrmtMode::Replicate16 => write!(f, ".rc16"),
-        }
-    }
-}
-
 #[repr(C)]
-#[derive(Clone, SrcsAsSlice, DstsAsSlice)]
+#[derive(Clone, SrcsAsSlice, DstsAsSlice, DisplayOp)]
+#[display_op(format = "prmpt {srcs[0]} [{sel}] {srcs[1]}")]
 /// Permutes `srcs` into `dst` using `selection`.
 pub struct OpPrmt {
     #[dst_type(GPR)]
@@ -4582,6 +4372,7 @@ pub struct OpPrmt {
     #[src_type(ALU)]
     pub sel: Src,
 
+    #[modifier(def = PrmtMode::Index)]
     pub mode: PrmtMode,
 }
 
@@ -4642,20 +4433,10 @@ impl Foldable for OpPrmt {
         f.set_u32_dst(self, &self.dst, dst);
     }
 }
-
-impl DisplayOp for OpPrmt {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "prmt{} {} [{}] {}",
-            self.mode, self.srcs[0], self.sel, self.srcs[1],
-        )
-    }
-}
 impl_display_for_op!(OpPrmt);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpSel {
     #[dst_type(GPR)]
     pub dst: Dst,
@@ -4667,15 +4448,10 @@ pub struct OpSel {
     pub srcs: [Src; 2],
 }
 
-impl DisplayOp for OpSel {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "sel {} {} {}", self.cond, self.srcs[0], self.srcs[1],)
-    }
-}
 impl_display_for_op!(OpSel);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpShfl {
     #[dst_type(GPR)]
     pub dst: Dst,
@@ -4692,14 +4468,10 @@ pub struct OpShfl {
     #[src_type(ALU)]
     pub c: Src,
 
+    #[modifier]
     pub op: ShflOp,
 }
 
-impl DisplayOp for OpShfl {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "shfl.{} {} {} {}", self.op, self.src, self.lane, self.c)
-    }
-}
 impl_display_for_op!(OpShfl);
 
 #[repr(C)]
@@ -4727,14 +4499,33 @@ impl DisplayOp for OpPLop3 {
         )
     }
 }
+
+#[cfg(test)]
+impl WithDefaultParser for OpPLop3 {
+    fn parse(input: &str) -> PResult<'_, Self> {
+        let dst = terminated(
+            preceded(whitespace, Dst::parse).repeat(),
+            fuzzy_tag(" ="),
+        );
+
+        let srcs = preceded(whitespace, Src::parse(SrcType::Pred)).repeat();
+        let ops = preceded(whitespace, LogicOp3::parse).repeat();
+        let op = preceded_unique(whitespace.and(tag("plop3")), srcs.and(ops));
+
+        dst.and(op)
+            .map(|(dsts, (srcs, ops))| OpPLop3 { dsts, srcs, ops })
+            .parse(input)
+    }
+}
 impl_display_for_op!(OpPLop3);
 
 #[repr(C)]
-#[derive(Clone, SrcsAsSlice, DstsAsSlice)]
+#[derive(Clone, SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpPSetP {
     #[dst_type(Pred)]
     pub dsts: [Dst; 2],
 
+    #[modifier]
     pub ops: [PredSetOp; 2],
 
     #[src_type(Pred)]
@@ -4760,18 +4551,8 @@ impl Foldable for OpPSetP {
     }
 }
 
-impl DisplayOp for OpPSetP {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "psetp{}{} {} {} {}",
-            self.ops[0], self.ops[1], self.srcs[0], self.srcs[1], self.srcs[2],
-        )
-    }
-}
-
 #[repr(C)]
-#[derive(Clone, SrcsAsSlice, DstsAsSlice)]
+#[derive(Clone, SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpPopC {
     #[dst_type(GPR)]
     pub dst: Dst,
@@ -4788,15 +4569,10 @@ impl Foldable for OpPopC {
     }
 }
 
-impl DisplayOp for OpPopC {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "popc {}", self.src,)
-    }
-}
 impl_display_for_op!(OpPopC);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpR2UR {
     #[dst_type(GPR)]
     pub dst: Dst,
@@ -4805,368 +4581,283 @@ pub struct OpR2UR {
     pub src: Src,
 }
 
-impl DisplayOp for OpR2UR {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "r2ur {}", self.src)
-    }
-}
 impl_display_for_op!(OpR2UR);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpTex {
     pub dsts: [Dst; 2],
     pub fault: Dst,
 
+    #[parameter]
     pub tex: TexRef,
 
     #[src_type(SSA)]
     pub srcs: [Src; 2],
 
+    #[modifier]
     pub dim: TexDim,
+    #[modifier(def = TexLodMode::Auto)]
     pub lod_mode: TexLodMode,
-    pub z_cmpr: bool,
+    #[modifier(".aoffi")]
     pub offset: bool,
+    #[modifier(".dc")]
+    pub z_cmpr: bool,
+    #[modifier(def = MemEvictionPriority::Normal)]
     pub mem_eviction_priority: MemEvictionPriority,
+    #[modifier]
     pub nodep: bool,
+
+    #[parameter("{:#x}")]
     pub mask: u8,
 }
 
-impl DisplayOp for OpTex {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "tex{}", self.dim)?;
-        if self.lod_mode != TexLodMode::Auto {
-            write!(f, ".{}", self.lod_mode)?;
-        }
-        if self.offset {
-            write!(f, ".aoffi")?;
-        }
-        if self.z_cmpr {
-            write!(f, ".dc")?;
-        }
-        write!(f, "{}", self.mem_eviction_priority)?;
-        if self.nodep {
-            write!(f, ".nodep")?;
-        }
-        write!(f, " {} {} {}", self.tex, self.srcs[0], self.srcs[1])
-    }
-}
 impl_display_for_op!(OpTex);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpTld {
+    #[parameter]
+    pub tex: TexRef,
+
     pub dsts: [Dst; 2],
     pub fault: Dst,
-
-    pub tex: TexRef,
 
     #[src_type(SSA)]
     pub srcs: [Src; 2],
 
+    #[modifier]
     pub dim: TexDim,
-    pub is_ms: bool,
+    #[modifier(def = TexLodMode::Auto)]
     pub lod_mode: TexLodMode,
+    #[modifier(".aoffi")]
     pub offset: bool,
+    #[modifier(".ms")]
+    pub is_ms: bool,
+    #[modifier(def = MemEvictionPriority::Normal)]
     pub mem_eviction_priority: MemEvictionPriority,
+    #[modifier]
     pub nodep: bool,
+
+    #[parameter("{:#x}")]
     pub mask: u8,
 }
 
-impl DisplayOp for OpTld {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "tld{}", self.dim)?;
-        if self.lod_mode != TexLodMode::Auto {
-            write!(f, ".{}", self.lod_mode)?;
-        }
-        if self.offset {
-            write!(f, ".aoffi")?;
-        }
-        if self.is_ms {
-            write!(f, ".ms")?;
-        }
-        write!(f, "{}", self.mem_eviction_priority)?;
-        if self.nodep {
-            write!(f, ".nodep")?;
-        }
-        write!(f, " {} {} {}", self.tex, self.srcs[0], self.srcs[1])
-    }
-}
 impl_display_for_op!(OpTld);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
+#[display_op(format = "tld4.g")]
 pub struct OpTld4 {
+    #[parameter]
+    pub tex: TexRef,
+
     pub dsts: [Dst; 2],
     pub fault: Dst,
 
-    pub tex: TexRef,
-
     #[src_type(SSA)]
     pub srcs: [Src; 2],
 
-    pub dim: TexDim,
+    #[parameter("c={:#x}")]
     pub comp: u8,
+
+    #[modifier]
+    pub dim: TexDim,
+    #[modifier(def = Tld4OffsetMode::None)]
     pub offset_mode: Tld4OffsetMode,
+    #[modifier(".dc")]
     pub z_cmpr: bool,
+    #[modifier(def = MemEvictionPriority::Normal)]
     pub mem_eviction_priority: MemEvictionPriority,
+    #[modifier]
     pub nodep: bool,
+
+    #[parameter("m={:#x}")]
     pub mask: u8,
 }
 
-impl DisplayOp for OpTld4 {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "tld4.g{}", self.dim)?;
-        if self.offset_mode != Tld4OffsetMode::None {
-            write!(f, ".{}", self.offset_mode)?;
-        }
-        if self.z_cmpr {
-            write!(f, ".dc")?;
-        }
-        write!(f, "{}", self.mem_eviction_priority)?;
-        if self.nodep {
-            write!(f, ".nodep")?;
-        }
-        write!(f, " {} {} {}", self.tex, self.srcs[0], self.srcs[1])
-    }
-}
 impl_display_for_op!(OpTld4);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
+#[op_format(format = "tmml.lod")]
 pub struct OpTmml {
     pub dsts: [Dst; 2],
 
+    #[parameter]
     pub tex: TexRef,
 
     #[src_type(SSA)]
     pub srcs: [Src; 2],
 
+    #[modifier]
     pub dim: TexDim,
+    #[modifier]
     pub nodep: bool,
+    #[parameter("{:#x}")]
     pub mask: u8,
 }
 
-impl DisplayOp for OpTmml {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "tmml.lod{}", self.dim)?;
-        if self.nodep {
-            write!(f, ".nodep")?;
-        }
-        write!(f, " {} {} {}", self.tex, self.srcs[0], self.srcs[1])
-    }
-}
 impl_display_for_op!(OpTmml);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpTxd {
     pub dsts: [Dst; 2],
     pub fault: Dst,
 
+    #[parameter]
     pub tex: TexRef,
 
     #[src_type(SSA)]
     pub srcs: [Src; 2],
 
+    #[modifier]
     pub dim: TexDim,
+    #[modifier(".aoffi")]
     pub offset: bool,
+    #[modifier(def = MemEvictionPriority::Normal)]
     pub mem_eviction_priority: MemEvictionPriority,
+    #[modifier]
     pub nodep: bool,
+    #[parameter("{:#x}")]
     pub mask: u8,
 }
 
-impl DisplayOp for OpTxd {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "txd{}", self.dim)?;
-        if self.offset {
-            write!(f, ".aoffi")?;
-        }
-        write!(f, "{}", self.mem_eviction_priority)?;
-        if self.nodep {
-            write!(f, ".nodep")?;
-        }
-        write!(f, " {} {} {}", self.tex, self.srcs[0], self.srcs[1])
-    }
-}
 impl_display_for_op!(OpTxd);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpTxq {
     pub dsts: [Dst; 2],
 
+    #[parameter]
     pub tex: TexRef,
 
     #[src_type(SSA)]
     pub src: Src,
 
+    #[parameter]
     pub query: TexQuery,
+    #[modifier]
     pub nodep: bool,
+    #[parameter("{:#x}")]
     pub mask: u8,
 }
 
-impl DisplayOp for OpTxq {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "txq")?;
-        if self.nodep {
-            write!(f, ".nodep")?;
-        }
-        write!(f, " {} {} {}", self.tex, self.src, self.query)
-    }
-}
 impl_display_for_op!(OpTxq);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
+#[display_op(format = "suld.p")]
 pub struct OpSuLd {
     pub dst: Dst,
     pub fault: Dst,
 
+    #[modifier]
     pub image_dim: ImageDim,
+    #[modifier]
     pub mem_order: MemOrder,
+    #[modifier(def = MemEvictionPriority::Normal)]
     pub mem_eviction_priority: MemEvictionPriority,
-    pub mask: u8,
+
+    #[src_type(SSA)]
+    pub coord: Src,
 
     #[src_type(GPR)]
     pub handle: Src,
 
-    #[src_type(SSA)]
-    pub coord: Src,
-}
-
-impl DisplayOp for OpSuLd {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "suld.p{}{}{} [{}] {}",
-            self.image_dim,
-            self.mem_order,
-            self.mem_eviction_priority,
-            self.coord,
-            self.handle,
-        )
-    }
+    #[parameter("{:#x}")]
+    pub mask: u8,
 }
 impl_display_for_op!(OpSuLd);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
+#[display_op(format = "sust.p")]
 pub struct OpSuSt {
+    #[modifier]
     pub image_dim: ImageDim,
+    #[modifier]
     pub mem_order: MemOrder,
+    #[modifier(def = MemEvictionPriority::Normal)]
     pub mem_eviction_priority: MemEvictionPriority,
-    pub mask: u8,
-
-    #[src_type(GPR)]
-    pub handle: Src,
 
     #[src_type(SSA)]
     pub coord: Src,
 
     #[src_type(SSA)]
     pub data: Src,
+
+    #[src_type(GPR)]
+    pub handle: Src,
+
+    #[parameter("{:#x}")]
+    pub mask: u8,
 }
 
-impl DisplayOp for OpSuSt {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "sust.p{}{}{} [{}] {} {}",
-            self.image_dim,
-            self.mem_order,
-            self.mem_eviction_priority,
-            self.coord,
-            self.data,
-            self.handle,
-        )
-    }
-}
 impl_display_for_op!(OpSuSt);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
+#[display_op(format = "suatom.p")]
 pub struct OpSuAtom {
     pub dst: Dst,
     pub fault: Dst,
 
+    #[modifier]
     pub image_dim: ImageDim,
 
+    #[modifier]
     pub atom_op: AtomOp,
+    #[modifier]
     pub atom_type: AtomType,
 
+    #[modifier]
     pub mem_order: MemOrder,
+    #[modifier(def = MemEvictionPriority::Normal)]
     pub mem_eviction_priority: MemEvictionPriority,
 
-    #[src_type(GPR)]
-    pub handle: Src,
-
     #[src_type(SSA)]
+    #[op_format("[{}]")]
     pub coord: Src,
 
     #[src_type(SSA)]
     pub data: Src,
+
+    #[src_type(GPR)]
+    pub handle: Src,
 }
 
-impl DisplayOp for OpSuAtom {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "suatom.p{}{}{}{}{} [{}] {} {}",
-            self.image_dim,
-            self.atom_op,
-            self.atom_type,
-            self.mem_order,
-            self.mem_eviction_priority,
-            self.coord,
-            self.data,
-            self.handle,
-        )
-    }
-}
 impl_display_for_op!(OpSuAtom);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpLd {
     pub dst: Dst,
 
     #[src_type(GPR)]
+    #[op_format(addr, offset = "offset")]
     pub addr: Src,
 
     pub offset: i32,
+    #[modifier]
     pub access: MemAccess,
 }
 
-impl DisplayOp for OpLd {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "ld{} [{}", self.access, self.addr)?;
-        if self.offset > 0 {
-            write!(f, "+{:#x}", self.offset)?;
-        }
-        write!(f, "]")
-    }
-}
 impl_display_for_op!(OpLd);
 
 #[allow(dead_code)]
-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Eq, Hash, PartialEq, ModifierDisplay, ModifierParse)]
 pub enum LdcMode {
+    #[modifier(default)]
     Indexed,
+    #[modifier("il")]
     IndexedLinear,
+    #[modifier("is")]
     IndexedSegmented,
+    #[modifier("isl")]
     IndexedSegmentedLinear,
-}
-
-impl fmt::Display for LdcMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            LdcMode::Indexed => Ok(()),
-            LdcMode::IndexedLinear => write!(f, ".il"),
-            LdcMode::IndexedSegmented => write!(f, ".is"),
-            LdcMode::IndexedSegmentedLinear => write!(f, ".isl"),
-        }
-    }
 }
 
 #[repr(C)]
@@ -5200,116 +4891,113 @@ impl DisplayOp for OpLdc {
         write!(f, "]")
     }
 }
+
+#[cfg(test)]
+impl WithDefaultParser for OpLdc {
+    fn parse(input: &str) -> PResult<'_, Self> {
+        let dst = terminated(preceded(whitespace, Dst::parse), fuzzy_tag(" ="));
+        let mods = Permutation((LdcMode::parse, MemType::parse));
+        let args = (
+            CBuf::parse.ws(),
+            delimited(
+                tag("[").ws(),
+                (Src::parse(SrcType::GPR).opt(), u16::parse.ws().opt()).and(),
+                tag("]").ws(),
+            ),
+        )
+            .and();
+        let op = preceded_unique(whitespace.and(tag("ldc")), mods.and(args));
+
+        dst.and(op)
+            .map(|(dst, ((mode, mem_type), (buf, (off, buf_off))))| OpLdc {
+                dst,
+                cb: Src {
+                    src_ref: SrcRef::CBuf(CBufRef {
+                        buf,
+                        offset: buf_off.unwrap_or(0),
+                    }),
+                    src_mod: SrcMod::None,
+                    src_swizzle: SrcSwizzle::None,
+                },
+                offset: off.unwrap_or(Src::new_zero()),
+                mem_type,
+                mode,
+            })
+            .parse(input)
+    }
+}
 impl_display_for_op!(OpLdc);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpSt {
     #[src_type(GPR)]
+    #[op_format(addr, offset = "offset")]
     pub addr: Src,
 
     #[src_type(SSA)]
     pub data: Src,
 
     pub offset: i32,
+    #[modifier]
     pub access: MemAccess,
 }
 
-impl DisplayOp for OpSt {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "st{} [{}", self.access, self.addr)?;
-        if self.offset > 0 {
-            write!(f, "+{:#x}", self.offset)?;
-        }
-        write!(f, "] {}", self.data)
-    }
-}
 impl_display_for_op!(OpSt);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpAtom {
     pub dst: Dst,
 
     #[src_type(GPR)]
+    #[op_format(addr, offset = "addr_offset")]
     pub addr: Src,
 
     #[src_type(GPR)]
+    #[op_format(def = Src::new_zero(), show_if = self.atom_op == AtomOp::CmpExch(AtomCmpSrc::Separate))]
     pub cmpr: Src,
 
     #[src_type(SSA)]
     pub data: Src,
 
+    #[modifier]
     pub atom_op: AtomOp,
+    #[modifier]
     pub atom_type: AtomType,
 
     pub addr_offset: i32,
 
+    #[modifier]
     pub mem_space: MemSpace,
+    #[modifier]
     pub mem_order: MemOrder,
+    #[modifier(def = MemEvictionPriority::Normal)]
     pub mem_eviction_priority: MemEvictionPriority,
 }
 
-impl DisplayOp for OpAtom {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "atom{}{}{}{}{}",
-            self.atom_op,
-            self.atom_type,
-            self.mem_space,
-            self.mem_order,
-            self.mem_eviction_priority,
-        )?;
-        write!(f, " [")?;
-        if !self.addr.is_zero() {
-            write!(f, "{}", self.addr)?;
-        }
-        if self.addr_offset > 0 {
-            if !self.addr.is_zero() {
-                write!(f, "+")?;
-            }
-            write!(f, "{:#x}", self.addr_offset)?;
-        }
-        write!(f, "]")?;
-        if self.atom_op == AtomOp::CmpExch(AtomCmpSrc::Separate) {
-            write!(f, " {}", self.cmpr)?;
-        }
-        write!(f, " {}", self.data)
-    }
-}
 impl_display_for_op!(OpAtom);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpAL2P {
     pub dst: Dst,
 
     #[src_type(GPR)]
+    #[op_format(addr, offset = "addr", prefix = "a")]
     pub offset: Src,
 
     pub addr: u16,
+    #[parameter(prefix = "c=")]
     pub comps: u8,
+    #[modifier(".o")]
     pub output: bool,
 }
 
-impl DisplayOp for OpAL2P {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "al2p")?;
-        if self.output {
-            write!(f, ".o")?;
-        }
-        write!(f, " a[{:#x}", self.addr)?;
-        if !self.offset.is_zero() {
-            write!(f, "+{}", self.offset)?;
-        }
-        write!(f, "]")
-    }
-}
 impl_display_for_op!(OpAL2P);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpALd {
     pub dst: Dst,
 
@@ -5317,142 +5005,94 @@ pub struct OpALd {
     pub vtx: Src,
 
     #[src_type(GPR)]
+    #[op_format(addr, offset = "addr", prefix = "a")]
     pub offset: Src,
 
     pub addr: u16,
+    #[parameter(prefix = "c=")]
     pub comps: u8,
+    #[modifier(".p")]
     pub patch: bool,
+    #[modifier(".o")]
     pub output: bool,
+    #[modifier(".phys")]
     pub phys: bool,
 }
 
-impl DisplayOp for OpALd {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "ald")?;
-        if self.output {
-            write!(f, ".o")?;
-        }
-        if self.patch {
-            write!(f, ".p")?;
-        }
-        if self.phys {
-            write!(f, ".phys")?;
-        }
-        write!(f, " a")?;
-        if !self.vtx.is_zero() {
-            write!(f, "[{}]", self.vtx)?;
-        }
-        write!(f, "[{:#x}", self.addr)?;
-        if !self.offset.is_zero() {
-            write!(f, "+{}", self.offset)?;
-        }
-        write!(f, "]")
-    }
-}
 impl_display_for_op!(OpALd);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpASt {
     #[src_type(GPR)]
     pub vtx: Src,
 
     #[src_type(GPR)]
+    #[op_format(addr, offset = "addr", prefix = "a")]
     pub offset: Src,
 
     #[src_type(SSA)]
     pub data: Src,
 
     pub addr: u16,
+    #[parameter(prefix = "c=")]
     pub comps: u8,
+    #[modifier(".p")]
     pub patch: bool,
+    #[modifier(".phys")]
     pub phys: bool,
 }
 
-impl DisplayOp for OpASt {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "ast")?;
-        if self.patch {
-            write!(f, ".p")?;
-        }
-        if self.phys {
-            write!(f, ".phys")?;
-        }
-        write!(f, " a")?;
-        if !self.vtx.is_zero() {
-            write!(f, "[{}]", self.vtx)?;
-        }
-        write!(f, "[{:#x}", self.addr)?;
-        if !self.offset.is_zero() {
-            write!(f, "+{}", self.offset)?;
-        }
-        write!(f, "] {}", self.data)
-    }
-}
 impl_display_for_op!(OpASt);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpIpa {
     pub dst: Dst,
-    pub addr: u16,
+    #[modifier]
     pub freq: InterpFreq,
+    #[modifier(def = InterpLoc::Default)]
     pub loc: InterpLoc,
+
+    #[parameter("a[{:#x}]")]
+    pub addr: u16,
     pub inv_w: Src,
+
+    #[op_format(def = Src::new_zero(), show_if = self.loc == InterpLoc::Offset)]
     pub offset: Src,
 }
 
-impl DisplayOp for OpIpa {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "ipa{}{} a[{:#x}] {}",
-            self.freq, self.loc, self.addr, self.inv_w
-        )?;
-        if self.loc == InterpLoc::Offset {
-            write!(f, " {}", self.offset)?;
-        }
-        Ok(())
-    }
-}
 impl_display_for_op!(OpIpa);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpLdTram {
     pub dst: Dst,
-    pub addr: u16,
+    #[modifier(".c", ".ab")]
     pub use_c: bool,
+    #[parameter("a[{:#x}]")]
+    pub addr: u16,
 }
 
-impl DisplayOp for OpLdTram {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "ldtram")?;
-        if self.use_c {
-            write!(f, ".c")?;
-        } else {
-            write!(f, ".ab")?;
-        }
-        write!(f, " a[{:#x}]", self.addr)?;
-        Ok(())
-    }
-}
 impl_display_for_op!(OpLdTram);
 
 #[allow(dead_code)]
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, ModifierDisplay, ModifierParse)]
 pub enum CCtlOp {
     Qry1, // Only available pre-Volta
     PF1,
+    #[modifier("pf1.5")]
     PF1_5, // Only available pre-Volta
     PF2,
     WB,
     IV,
     IVAll,
     RS,
-    RSLB,   // Only available pre-Volta
+    RSLB, // Only available pre-Volta
+    #[modifier("ivallp")]
     IVAllP, // Only available on Volta+
-    WBAll,  // Only available on Volta+
+    WBAll, // Only available on Volta+
+    #[modifier("wballp")]
     WBAllP, // Only available on Volta+
 }
 
@@ -5474,25 +5114,6 @@ impl CCtlOp {
     }
 }
 
-impl fmt::Display for CCtlOp {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            CCtlOp::Qry1 => write!(f, "qry1"),
-            CCtlOp::PF1 => write!(f, "pf1"),
-            CCtlOp::PF1_5 => write!(f, "pf1.5"),
-            CCtlOp::PF2 => write!(f, "pf2"),
-            CCtlOp::WB => write!(f, "wb"),
-            CCtlOp::IV => write!(f, "iv"),
-            CCtlOp::IVAll => write!(f, "ivall"),
-            CCtlOp::RS => write!(f, "rs"),
-            CCtlOp::RSLB => write!(f, "rslb"),
-            CCtlOp::IVAllP => write!(f, "ivallp"),
-            CCtlOp::WBAll => write!(f, "wball"),
-            CCtlOp::WBAllP => write!(f, "wballp"),
-        }
-    }
-}
-
 #[repr(C)]
 #[derive(SrcsAsSlice, DstsAsSlice)]
 pub struct OpCCtl {
@@ -5508,66 +5129,84 @@ pub struct OpCCtl {
 
 impl DisplayOp for OpCCtl {
     fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "cctl{}", self.mem_space)?;
+        write!(f, "cctl{}{}", self.mem_space, self.op)?;
         if !self.op.is_all() {
-            write!(f, " [{}", self.addr)?;
-            if self.addr_offset > 0 {
-                write!(f, "+{:#x}", self.addr_offset)?;
-            }
-            write!(f, "]")?;
+            write!(
+                f,
+                " {}",
+                FmtAddr {
+                    src: self.addr,
+                    off: self.addr_offset as i64
+                }
+            )?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+impl WithDefaultParser for OpCCtl {
+    fn parse(input: &str) -> PResult<'_, Self> {
+        let mods = Permutation((MemSpace::parse, CCtlOp::parse));
+        let addr = FmtAddr::parse.opt();
+        preceded_unique(tag("cctl"), mods.and(addr.ws()))
+            .and_then(|((mem_space, op), addr)| {
+                if op.is_all() && addr.is_none() {
+                    return Err("Address is required for this OP".into());
+                }
+                let (addr, addr_offset) = match addr {
+                    Some(FmtAddr { src, off }) => (
+                        src,
+                        off.try_into().map_err(|_| "Offset must fit in i32")?,
+                    ),
+                    None => (Src::new_zero(), 0),
+                };
+
+                Ok(OpCCtl {
+                    op,
+                    mem_space,
+                    addr,
+                    addr_offset,
+                })
+            })
+            .parse(input)
     }
 }
 impl_display_for_op!(OpCCtl);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
+#[display_op(format = "membar.sc")]
 pub struct OpMemBar {
+    #[modifier]
     pub scope: MemScope,
 }
 
-impl DisplayOp for OpMemBar {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "membar.sc.{}", self.scope)
-    }
-}
 impl_display_for_op!(OpMemBar);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpBClear {
     pub dst: Dst,
 }
 
-impl DisplayOp for OpBClear {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "bclear")
-    }
-}
 impl_display_for_op!(OpBClear);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
+#[display_op(format = "bmov.32")]
 pub struct OpBMov {
     pub dst: Dst,
     pub src: Src,
+
+    #[modifier]
     pub clear: bool,
 }
 
-impl DisplayOp for OpBMov {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "bmov.32")?;
-        if self.clear {
-            write!(f, ".clear")?;
-        }
-        write!(f, " {}", self.src)
-    }
-}
 impl_display_for_op!(OpBMov);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpBreak {
     #[dst_type(Bar)]
     pub bar_out: Dst,
@@ -5579,15 +5218,10 @@ pub struct OpBreak {
     pub cond: Src,
 }
 
-impl DisplayOp for OpBreak {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "break {} {}", self.bar_in, self.cond)
-    }
-}
 impl_display_for_op!(OpBreak);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpBSSy {
     #[dst_type(Bar)]
     pub bar_out: Dst,
@@ -5601,15 +5235,10 @@ pub struct OpBSSy {
     pub target: Label,
 }
 
-impl DisplayOp for OpBSSy {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "bssy {} {} {}", self.bar_in, self.cond, self.target)
-    }
-}
 impl_display_for_op!(OpBSSy);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpBSync {
     #[src_type(Bar)]
     pub bar: Src,
@@ -5618,179 +5247,113 @@ pub struct OpBSync {
     pub cond: Src,
 }
 
-impl DisplayOp for OpBSync {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "bsync {} {}", self.bar, self.cond)
-    }
-}
 impl_display_for_op!(OpBSync);
 
 #[repr(C)]
-#[derive(Clone, SrcsAsSlice, DstsAsSlice)]
+#[derive(Clone, SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpBra {
     pub target: Label,
 }
 
-impl DisplayOp for OpBra {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "bra {}", self.target)
-    }
-}
 impl_display_for_op!(OpBra);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpSSy {
     pub target: Label,
 }
 
-impl DisplayOp for OpSSy {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "ssy {}", self.target)
-    }
-}
 impl_display_for_op!(OpSSy);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpSync {
     pub target: Label,
 }
 
-impl DisplayOp for OpSync {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "sync {}", self.target)
-    }
-}
 impl_display_for_op!(OpSync);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpBrk {
     pub target: Label,
 }
 
-impl DisplayOp for OpBrk {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "brk {}", self.target)
-    }
-}
 impl_display_for_op!(OpBrk);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpPBk {
     pub target: Label,
 }
 
-impl DisplayOp for OpPBk {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "pbk {}", self.target)
-    }
-}
 impl_display_for_op!(OpPBk);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpCont {
     pub target: Label,
 }
 
-impl DisplayOp for OpCont {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "cont {}", self.target)
-    }
-}
 impl_display_for_op!(OpCont);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpPCnt {
     pub target: Label,
 }
 
-impl DisplayOp for OpPCnt {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "pcnt {}", self.target)
-    }
-}
 impl_display_for_op!(OpPCnt);
 
 #[repr(C)]
-#[derive(Clone, SrcsAsSlice, DstsAsSlice)]
+#[derive(Clone, SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpExit {}
 
-impl DisplayOp for OpExit {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "exit")
-    }
-}
 impl_display_for_op!(OpExit);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpWarpSync {
+    #[parameter("{:#x}")]
     pub mask: u32,
 }
 
-impl DisplayOp for OpWarpSync {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "warpsync 0x{:x}", self.mask)
-    }
-}
 impl_display_for_op!(OpWarpSync);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
+#[display_op(format = "bar.sync")]
 pub struct OpBar {}
 
-impl DisplayOp for OpBar {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "bar.sync")
-    }
-}
 impl_display_for_op!(OpBar);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpCS2R {
     pub dst: Dst,
+    #[parameter("sr[{:#x}]")]
     pub idx: u8,
 }
 
-impl DisplayOp for OpCS2R {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "cs2r sr[{:#x}]", self.idx)
-    }
-}
 impl_display_for_op!(OpCS2R);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpIsberd {
     #[dst_type(GPR)]
     pub dst: Dst,
 
     #[src_type(SSA)]
+    #[op_format("[{}]")]
     pub idx: Src,
 }
 
-impl DisplayOp for OpIsberd {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "isberd [{}]", self.idx)
-    }
-}
 impl_display_for_op!(OpIsberd);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpKill {}
 
-impl DisplayOp for OpKill {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "kill")
-    }
-}
 impl_display_for_op!(OpKill);
 
 #[repr(C)]
@@ -5808,11 +5371,23 @@ impl DisplayOp for OpNop {
         Ok(())
     }
 }
+
+#[cfg(test)]
+impl WithDefaultParser for OpNop {
+    fn parse(input: &str) -> PResult<'_, Self> {
+        preceded_unique(fuzzy_tag("nop "), Label::parse.opt())
+            .map(|label| OpNop { label })
+            .parse(input)
+    }
+}
 impl_display_for_op!(OpNop);
 
 #[allow(dead_code)]
+#[derive(ModifierDisplay, ModifierParse)]
 pub enum PixVal {
+    #[modifier("mscount")]
     MsCount,
+    #[modifier("covmask")]
     CovMask,
     Covered,
     Offset,
@@ -5821,62 +5396,31 @@ pub enum PixVal {
     InnerCoverage,
 }
 
-impl fmt::Display for PixVal {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            PixVal::MsCount => write!(f, ".mscount"),
-            PixVal::CovMask => write!(f, ".covmask"),
-            PixVal::Covered => write!(f, ".covered"),
-            PixVal::Offset => write!(f, ".offset"),
-            PixVal::CentroidOffset => write!(f, ".centroid_offset"),
-            PixVal::MyIndex => write!(f, ".my_index"),
-            PixVal::InnerCoverage => write!(f, ".inner_coverage"),
-        }
-    }
-}
-
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpPixLd {
     pub dst: Dst,
+    #[modifier]
     pub val: PixVal,
 }
 
-impl DisplayOp for OpPixLd {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "pixld{}", self.val)
-    }
-}
 impl_display_for_op!(OpPixLd);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpS2R {
     pub dst: Dst,
+    #[parameter("sr[{:#x}]")]
     pub idx: u8,
 }
 
-impl DisplayOp for OpS2R {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "s2r sr[{:#x}]", self.idx)
-    }
-}
 impl_display_for_op!(OpS2R);
 
+#[derive(EnumDisplay, EnumParse)]
 pub enum VoteOp {
     Any,
     All,
     Eq,
-}
-
-impl fmt::Display for VoteOp {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            VoteOp::Any => write!(f, "any"),
-            VoteOp::All => write!(f, "all"),
-            VoteOp::Eq => write!(f, "eq"),
-        }
-    }
 }
 
 #[repr(C)]
@@ -5915,30 +5459,64 @@ impl DisplayOp for OpVote {
 }
 impl_display_for_op!(OpVote);
 
+#[cfg(test)]
+impl WithDefaultParser for OpVote {
+    fn parse(input: &str) -> PResult<'_, Self> {
+        let dst = (
+            Dst::parse
+                .and(preceded(whitespace, Dst::parse).opt())
+                .and_then(|(a, b)| {
+                    Ok(match (a, b) {
+                        (Dst::None, _) => (Dst::None, Dst::None),
+                        (a, Some(b)) | (b, Some(a))
+                            if a.is_gpr() && b.is_predicate() =>
+                        {
+                            (a, b)
+                        }
+                        (a, None) if a.is_gpr() => (a, Dst::None),
+                        (a, None) if a.is_predicate() => (Dst::None, a),
+                        _ => {
+                            return Err(
+                                "Dst not valid for neither vote nor ballot"
+                                    .into(),
+                            )
+                        }
+                    })
+                }),
+            tag("none").map(|_| (Dst::None, Dst::None)),
+        )
+            .or();
+
+        let dst = terminated(dst, tag("=").ws());
+        let op = preceded_unique(
+            whitespace.and(tag("vote.")),
+            VoteOp::parse.and(Src::parse(SrcType::Pred).ws()),
+        );
+        dst.and(op)
+            .map(|((ballot, vote), (op, pred))| OpVote {
+                ballot,
+                vote,
+                op,
+                pred,
+            })
+            .parse(input)
+    }
+}
+
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpUndef {
     pub dst: Dst,
 }
 
-impl DisplayOp for OpUndef {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "undef {}", self.dst)
-    }
-}
 impl_display_for_op!(OpUndef);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpSrcBar {
     pub src: Src,
 }
 
-impl DisplayOp for OpSrcBar {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "src_bar {}", self.src)
-    }
-}
 impl_display_for_op!(OpSrcBar);
 
 pub struct VecPair<A, B> {
@@ -6024,6 +5602,18 @@ impl<A: Clone, B: Clone> VecPair<A, B> {
     }
 }
 
+impl<A, B> From<Vec<(A, B)>> for VecPair<A, B> {
+    fn from(mut value: Vec<(A, B)>) -> Self {
+        let mut res = VecPair::new();
+        res.a.reserve(value.len());
+        res.b.reserve(value.len());
+        for (a, b) in value.drain(..) {
+            res.push(a, b);
+        }
+        res
+    }
+}
+
 pub struct PhiAllocator {
     count: u32,
 }
@@ -6031,6 +5621,11 @@ pub struct PhiAllocator {
 impl PhiAllocator {
     pub fn new() -> PhiAllocator {
         PhiAllocator { count: 0 }
+    }
+
+    #[cfg(test)]
+    pub fn from_next_usable(count: u32) -> PhiAllocator {
+        PhiAllocator { count }
     }
 
     pub fn alloc(&mut self) -> u32 {
@@ -6088,6 +5683,24 @@ impl DisplayOp for OpPhiSrcs {
 }
 impl_display_for_op!(OpPhiSrcs);
 
+#[cfg(test)]
+impl WithDefaultParser for OpPhiSrcs {
+    fn parse<'a>(input: &'a str) -> PResult<'a, Self> {
+        let phi = preceded(whitespace.and(one_of("φp")), u32::parse)
+            .and(preceded(tag("=").ws(), Src::parse(SrcType::GPR)))
+            .ws();
+
+        let phi_list = separated_list_terminated(phi, tag(",").ws(), eoi);
+
+        preceded_unique(tag("phi_src").ws(), phi_list)
+            .map(|srcs| OpPhiSrcs { srcs: srcs.into() })
+            .parse(input)
+            .inspect(|x| {
+                dbg!(x.0);
+            })
+    }
+}
+
 #[repr(C)]
 #[derive(SrcsAsSlice)]
 pub struct OpPhiDsts {
@@ -6136,22 +5749,32 @@ impl DisplayOp for OpPhiDsts {
 }
 impl_display_for_op!(OpPhiDsts);
 
+#[cfg(test)]
+impl WithDefaultParser for OpPhiDsts {
+    fn parse(input: &str) -> PResult<'_, Self> {
+        let phi = Dst::parse
+            .and(preceded(tag("=").ws().and(one_of("φp")), u32::parse))
+            .map(|(a, b)| (b, a))
+            .ws();
+        let phi_list = separated_list_terminated(phi, tag(",").ws(), eoi);
+
+        preceded_unique(tag("phi_dst").ws(), phi_list)
+            .map(|dsts| OpPhiDsts { dsts: dsts.into() })
+            .parse(input)
+    }
+}
+
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpCopy {
     pub dst: Dst,
     pub src: Src,
 }
 
-impl DisplayOp for OpCopy {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "copy {}", self.src)
-    }
-}
 impl_display_for_op!(OpCopy);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 /// Copies a value and pins its destination in the register file
 pub struct OpPin {
     pub dst: Dst,
@@ -6159,15 +5782,10 @@ pub struct OpPin {
     pub src: Src,
 }
 
-impl DisplayOp for OpPin {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "pin {}", self.src)
-    }
-}
 impl_display_for_op!(OpPin);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 /// Copies a pinned value to an unpinned value
 pub struct OpUnpin {
     pub dst: Dst,
@@ -6175,25 +5793,15 @@ pub struct OpUnpin {
     pub src: Src,
 }
 
-impl DisplayOp for OpUnpin {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "unpin {}", self.src)
-    }
-}
 impl_display_for_op!(OpUnpin);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpSwap {
     pub dsts: [Dst; 2],
     pub srcs: [Src; 2],
 }
 
-impl DisplayOp for OpSwap {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "swap {} {}", self.srcs[0], self.srcs[1])
-    }
-}
 impl_display_for_op!(OpSwap);
 
 #[repr(C)]
@@ -6258,6 +5866,9 @@ impl DisplayOp for OpParCopy {
 
     fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "par_copy")?;
+        if let Some(tmp) = self.tmp {
+            write!(f, "[{tmp}]")?;
+        }
         for (i, (dst, src)) in self.dsts_srcs.iter().enumerate() {
             if i > 0 {
                 write!(f, ",")?;
@@ -6268,6 +5879,21 @@ impl DisplayOp for OpParCopy {
     }
 }
 impl_display_for_op!(OpParCopy);
+
+#[cfg(test)]
+impl WithDefaultParser for OpParCopy {
+    fn parse(input: &str) -> PResult<'_, Self> {
+        let tmp = delimited(tag("["), RegRef::parse, tag("]")).opt();
+        let copy = Dst::parse.and(preceded(
+            whitespace.and(tag("=")).and(whitespace),
+            Src::parse(SrcType::GPR),
+        ));
+        let copies = many_terminated(copy.ws(), eoi).map(|x| x.into());
+        preceded_unique(whitespace.and(tag("par_copy")), tmp.and(copies))
+            .map(|(tmp, dsts_srcs)| OpParCopy { tmp, dsts_srcs })
+            .parse(input)
+    }
+}
 
 #[repr(C)]
 #[derive(DstsAsSlice)]
@@ -6305,25 +5931,34 @@ impl DisplayOp for OpRegOut {
 }
 impl_display_for_op!(OpRegOut);
 
-#[derive(Copy, Clone, Debug, PartialEq)]
+#[cfg(test)]
+impl WithDefaultParser for OpRegOut {
+    fn parse(input: &str) -> PResult<'_, Self> {
+        preceded_unique(
+            (whitespace, tag("reg_out")).and(),
+            preceded(
+                whitespace.and(tag("{")),
+                separated_list_terminated(
+                    Src::parse(SrcType::GPR).ws(),
+                    tag(",").ws(),
+                    tag("}"),
+                ),
+            ),
+        )
+        .map(|srcs| OpRegOut { srcs })
+        .parse(input)
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, ModifierDisplay, ModifierParse)]
 pub enum OutType {
     Emit,
     Cut,
     EmitThenCut,
 }
 
-impl fmt::Display for OutType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            OutType::Emit => write!(f, "emit"),
-            OutType::Cut => write!(f, "cut"),
-            OutType::EmitThenCut => write!(f, "emit_then_cut"),
-        }
-    }
-}
-
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
 pub struct OpOut {
     pub dst: Dst,
 
@@ -6333,28 +5968,21 @@ pub struct OpOut {
     #[src_type(ALU)]
     pub stream: Src,
 
+    #[modifier]
     pub out_type: OutType,
 }
 
-impl DisplayOp for OpOut {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "out.{} {} {}", self.out_type, self.handle, self.stream)
-    }
-}
 impl_display_for_op!(OpOut);
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(SrcsAsSlice, DstsAsSlice, DisplayOp)]
+#[display_op(format = "out.final")]
 pub struct OpOutFinal {
     #[src_type(SSA)]
+    #[op_format("{{ {} }}")]
     pub handle: Src,
 }
 
-impl DisplayOp for OpOutFinal {
-    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "out.final {{ {} }}", self.handle)
-    }
-}
 impl_display_for_op!(OpOutFinal);
 
 /// Describes an annotation on an instruction.
@@ -6377,7 +6005,18 @@ impl fmt::Display for OpAnnotate {
     }
 }
 
-#[derive(DisplayOp, DstsAsSlice, SrcsAsSlice, FromVariants)]
+#[cfg(test)]
+impl WithDefaultParser for OpAnnotate {
+    fn parse(input: &str) -> PResult<'_, Self> {
+        line_comment("//")
+            .map(|x| OpAnnotate {
+                annotation: x.trim().to_string(),
+            })
+            .parse(input)
+    }
+}
+
+#[derive(DisplayOp, DstsAsSlice, SrcsAsSlice, FromVariants, EnumParse)]
 pub enum Op {
     FAdd(OpFAdd),
     FFma(OpFFma),
@@ -6406,8 +6045,8 @@ pub enum Op {
     IAbs(OpIAbs),
     IAdd2(OpIAdd2),
     IAdd2X(OpIAdd2X),
-    IAdd3(OpIAdd3),
     IAdd3X(OpIAdd3X),
+    IAdd3(OpIAdd3),
     IDp4(OpIDp4),
     IMad(OpIMad),
     IMad64(OpIMad64),
@@ -6487,8 +6126,8 @@ pub enum Op {
     Swap(OpSwap),
     ParCopy(OpParCopy),
     RegOut(OpRegOut),
-    Out(OpOut),
     OutFinal(OpOutFinal),
+    Out(OpOut),
     Annotate(OpAnnotate),
 }
 impl_display_for_op!(Op);
@@ -6573,6 +6212,19 @@ impl fmt::Display for PredRef {
     }
 }
 
+#[cfg(test)]
+impl WithDefaultParser for PredRef {
+    fn parse(input: &str) -> PResult<'_, Self> {
+        (
+            tag("pT").map(|_| PredRef::None),
+            SSAValue::parse.map(PredRef::SSA),
+            RegRef::parse.map(PredRef::Reg),
+        )
+            .or()
+            .parse(input)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Pred {
     pub pred_ref: PredRef,
@@ -6628,6 +6280,18 @@ impl fmt::Display for Pred {
             write!(f, "!")?;
         }
         self.pred_ref.fmt(f)
+    }
+}
+
+#[cfg(test)]
+impl WithDefaultParser for Pred {
+    fn parse(input: &str) -> PResult<'_, Self> {
+        preceded(whitespace, tag("!").opt().and(PredRef::parse))
+            .map(|(n, p)| Pred {
+                pred_ref: p,
+                pred_inv: n.is_some(),
+            })
+            .parse(input)
     }
 }
 
@@ -6727,6 +6391,37 @@ impl fmt::Display for InstrDeps {
             write!(f, " yld")?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+impl WithDefaultParser for InstrDeps {
+    fn parse(input: &str) -> PResult<'_, Self> {
+        let bit_parser = take_while1(|c| c.is_digit(2)).and_then(|x| {
+            x.parse()
+                .map_err(|_| ErrorKind::CustomErr("Invalid bitmask".into()))
+        });
+
+        let delay = preceded_unique(fuzzy_tag(" delay="), u8::parse);
+        let wt = preceded_unique(fuzzy_tag(" wt="), &bit_parser);
+        let rd_bar = preceded_unique(fuzzy_tag(" rd:"), i8::parse);
+        let wr_bar = preceded_unique(fuzzy_tag(" wr:"), i8::parse);
+        let reuse = preceded_unique(fuzzy_tag(" reuse"), &bit_parser);
+        let yld = fuzzy_tag(" yld");
+        let complete = OptionalPermutation((
+            delay, wt, rd_bar, wr_bar, reuse, yld,
+        ))
+        .map(|(delay, wt, rd_bar, wr_bar, reuse, yld)| -> _ {
+            InstrDeps {
+                delay: delay.unwrap_or(0),
+                wt_bar_mask: wt.unwrap_or(0),
+                rd_bar: rd_bar.unwrap_or(-1),
+                wr_bar: wr_bar.unwrap_or(-1),
+                reuse_mask: reuse.unwrap_or(0),
+                yld: yld.is_some(),
+            }
+        });
+        complete.parse(input)
     }
 }
 
@@ -7020,6 +6715,33 @@ impl fmt::Display for Instr {
     }
 }
 
+#[cfg(test)]
+impl WithDefaultParser for Instr {
+    fn parse(input: &str) -> PResult<'_, Self> {
+        let pred = preceded_unique(tag("@"), Pred::parse).opt().map(|x| {
+            x.unwrap_or(Pred {
+                pred_ref: PredRef::None,
+                pred_inv: false,
+            })
+        });
+
+        let op = Op::parse.ws();
+        let deps = preceded(tag("//"), InstrDeps::parse)
+            .opt()
+            .map(|x| x.unwrap_or(InstrDeps::new()));
+        let complete = (pred, op, deps).and().map(|(pred, op, deps)| Instr {
+            pred,
+            op,
+            deps,
+        });
+        let annotation = preceded(fuzzy_tag("// "), OpAnnotate::parse)
+            .ws()
+            .map(Instr::new);
+
+        (annotation, complete).or().parse(input)
+    }
+}
+
 impl<T: Into<Op>> From<T> for Instr {
     fn from(value: T) -> Self {
         Self::new(value)
@@ -7245,6 +6967,152 @@ impl fmt::Display for Function {
             write!(f, "]\n")?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+impl WithDefaultParser for Function {
+    fn parse(input: &str) -> PResult<'_, Self> {
+        use std::collections::{HashMap, HashSet};
+
+        let block_st = preceded(
+            tag("block"),
+            (
+                tag(".u").opt().map(|x| x.is_some()),
+                usize::parse.ws(),
+                Label::parse,
+            )
+                .and(),
+        );
+
+        let pred_succ = preceded(
+            tag("["),
+            separated_list_terminated(
+                usize::parse.ws(),
+                tag(",").ws(),
+                tag("]"),
+            ),
+        )
+        .ws();
+
+        let block = |input| {
+            let instr =
+                parse_within(take_while(|c| c != '\n'), Instr::parse.ws())
+                    .map(|x| Box::new(x));
+            let instrs =
+                many_terminated(delimited(wsnewl, instr, wsnewl), tag("}"));
+
+            let (input, (uniform, idx, label)) = block_st.parse(input)?;
+            let (input, pred) = pred_succ.parse(input)?;
+            let (input, _) = fuzzy_tag(" -> { \n").parse(input)?;
+            let (input, instrs) = instrs
+                .add_context(|| format!("In block {idx} {label}"))
+                .parse(input)?;
+            let (input, _) = tag("->").ws().parse(input)?;
+            let (input, succ) = pred_succ.parse(input)?;
+
+            let block = BasicBlock {
+                label,
+                uniform,
+                instrs,
+            };
+            Ok((input, (idx, pred, succ, block)))
+        };
+
+        let compelte =
+            many_terminated(preceded(wsnewl, block), wsnewl.and(eoi));
+        let (rest, res) = compelte.parse(input)?;
+
+        let mut nodes = Vec::new();
+        let mut edges = Vec::new();
+        let mut fwedges = HashSet::new();
+
+        for (idx, from, to, instrs) in res.into_iter() {
+            nodes.push((idx, instrs));
+            edges.extend(from.into_iter().map(|x| (x, idx)));
+            fwedges.extend(to.into_iter().map(|x| (idx, x)));
+        }
+        nodes.sort_unstable_by_key(|(idx, _blk)| *idx);
+        // Find duplicates
+        let dup = nodes
+            .iter()
+            .zip(nodes.iter().skip(1))
+            .find(|(a, b)| a.0 == b.0);
+        if let Some(((idx, _), _)) = dup {
+            return Err(ParseError::new(
+                input,
+                ErrorKind::CustomErr(
+                    format!("Input has duplicated block index {idx}").into(),
+                ),
+            ));
+        }
+
+        let bkedges: HashSet<_> = edges.iter().cloned().collect();
+        if fwedges != bkedges {
+            return Err(ParseError::new(
+                input,
+                ErrorKind::CustomErr(
+                    format!("Forward and Backward edges do not match!").into(),
+                ),
+            ));
+        }
+        let transl_map: HashMap<usize, usize> = nodes
+            .iter()
+            .enumerate()
+            .map(|(idx, (blidx, _))| (*blidx, idx))
+            .collect();
+        let edges: Result<Vec<_>, usize> = edges
+            .into_iter()
+            .map(|(a, b)| {
+                Ok((
+                    *transl_map.get(&a).ok_or(a)?,
+                    *transl_map.get(&b).ok_or(b)?,
+                ))
+            })
+            .collect();
+        let edges = edges.map_err(|e| {
+            ParseError::new(
+                input,
+                ErrorKind::CustomErr(
+                    format!("Cannot find block index {e}").into(),
+                ),
+            )
+        })?;
+        let nodes: Vec<_> = nodes.into_iter().map(|(_idx, blk)| blk).collect();
+
+        let cfg = CFG::from_blocks_edges(nodes, edges);
+        let max_ssa = cfg
+            .iter()
+            .flat_map(|x| x.instrs.iter())
+            .flat_map(|x| x.dsts().iter().flat_map(|d| d.iter_ssa()))
+            .map(|x| x.idx())
+            .max()
+            .unwrap_or(0);
+        let max_phi = cfg
+            .iter()
+            .flat_map(|x| x.instrs.iter())
+            .flat_map(|x| {
+                match &x.op {
+                    Op::PhiSrcs(x) => Some(&x.srcs.a),
+                    Op::PhiDsts(x) => Some(&x.dsts.a),
+                    _ => None,
+                }
+                .into_iter()
+                .flat_map(|x| x.iter().copied())
+            })
+            .max();
+        let next_phi = match max_phi {
+            Some(x) => x + 1,
+            None => 0,
+        };
+        Ok((
+            rest,
+            Function {
+                ssa_alloc: SSAValueAllocator::from_max_id(max_ssa),
+                phi_alloc: PhiAllocator::from_next_usable(next_phi),
+                blocks: cfg,
+            },
+        ))
     }
 }
 
@@ -7491,6 +7359,29 @@ pub struct ShaderInfo {
     pub io: ShaderIoInfo,
 }
 
+impl Default for ShaderInfo {
+    fn default() -> Self {
+        Self {
+            max_warps_per_sm: 0,
+            num_gprs: 0,
+            num_control_barriers: 0,
+            num_instrs: 0,
+            num_static_cycles: 0,
+            num_spills_to_mem: 0,
+            num_fills_from_mem: 0,
+            num_spills_to_reg: 0,
+            num_fills_from_reg: 0,
+            slm_size: 0,
+            max_crs_depth: 0,
+            uses_global_mem: false,
+            writes_global_mem: false,
+            uses_fp64: false,
+            stage: ShaderStageInfo::Vertex,
+            io: ShaderIoInfo::None,
+        }
+    }
+}
+
 pub trait ShaderModel {
     fn sm(&self) -> u8;
     fn num_regs(&self, file: RegFile) -> u32;
@@ -7535,6 +7426,15 @@ pub fn max_warps_per_sm(gprs: u32) -> u32 {
     min(max_warps, 48)
 }
 
+macro_rules! pass {
+    ($s: expr, $pass: ident) => {
+        $s.$pass();
+        if DEBUG.print() {
+            eprintln!("NAK IR after {}:\n{}", stringify!($pass), $s);
+        }
+    };
+}
+
 pub struct Shader<'a> {
     pub sm: &'a dyn ShaderModel,
     pub info: ShaderInfo,
@@ -7559,6 +7459,40 @@ impl Shader<'_> {
         for f in &mut self.functions {
             f.map_instrs(&mut map);
         }
+    }
+
+    pub fn optimize(&mut self) {
+        let s = self;
+        if DEBUG.print() {
+            eprintln!("NAK IR:\n{}", &s);
+        }
+
+        pass!(s, opt_bar_prop);
+        pass!(s, opt_uniform_instrs);
+        pass!(s, opt_copy_prop);
+        pass!(s, opt_prmt);
+        pass!(s, opt_lop);
+        pass!(s, opt_copy_prop);
+        pass!(s, opt_dce);
+        pass!(s, opt_out);
+    }
+
+    pub fn finalize(&mut self) {
+        let s = self;
+
+        pass!(s, legalize);
+        pass!(s, assign_regs);
+        pass!(s, lower_par_copies);
+        pass!(s, lower_copy_swap);
+        if s.sm.sm() >= 70 {
+            pass!(s, opt_jump_thread);
+        } else {
+            pass!(s, opt_crs);
+        }
+
+        s.remove_annotations();
+
+        pass!(s, calc_instr_deps);
     }
 
     /// Remove all annotations, presumably before encoding the shader.
