@@ -694,6 +694,8 @@ environment variables:
     for single-frame traces run multiple times in a CI where this algorithm can
     immediately chose the optimal rendering mode for each RP.
 
+  The algorithm can be set via the driconf option ``tu_autotune_algorithm`` as well.
+
 .. envvar:: TU_AUTOTUNE_FLAGS
 
   Modifies the behavior of the selected algorithm. Supported flags are:
