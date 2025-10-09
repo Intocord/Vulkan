@@ -39,6 +39,9 @@ struct vk_subpass_attachment {
    /** VkAttachmentReference2::attachment */
    uint32_t attachment;
 
+   /** VkAttachmentDescription2::flags */
+   VkAttachmentDescriptionFlags flags;
+
    /** Aspects referenced by this attachment
     *
     * For an input attachment, this is VkAttachmentReference2::aspectMask.

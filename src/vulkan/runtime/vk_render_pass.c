@@ -376,8 +376,12 @@ vk_subpass_attachment_init(struct vk_subpass_attachment *att,
    struct vk_render_pass_attachment *pass_att =
       &pass->attachments[ref->attachment];
 
+   VkAttachmentDescriptionFlags flags =
+      ref->attachment == VK_ATTACHMENT_UNUSED ? 0 : attachments[ref->attachment].flags;
+
    *att = (struct vk_subpass_attachment) {
       .attachment =     ref->attachment,
+      .flags =          flags,
       .aspects =        vk_format_aspects(pass_att->format),
       .usage =          usage,
       .layout =         ref->layout,
@@ -1813,6 +1817,20 @@ load_attachment(struct vk_command_buffer *cmd_buffer,
    disp->CmdEndRendering(vk_command_buffer_to_handle(cmd_buffer));
 }
 
+static VkRenderingAttachmentFlagsKHR
+get_rendering_attachment_flags(const struct vk_subpass_attachment *sp_att)
+{
+   VkRenderingAttachmentFlagsKHR flags = 0;
+
+   if (sp_att->flags & VK_ATTACHMENT_DESCRIPTION_RESOLVE_SKIP_TRANSFER_FUNCTION_BIT_KHR)
+      flags |= VK_RENDERING_ATTACHMENT_RESOLVE_SKIP_TRANSFER_FUNCTION_BIT_KHR;
+
+   if (sp_att->flags & VK_ATTACHMENT_DESCRIPTION_RESOLVE_ENABLE_TRANSFER_FUNCTION_BIT_KHR)
+      flags |= VK_RENDERING_ATTACHMENT_RESOLVE_ENABLE_TRANSFER_FUNCTION_BIT_KHR;
+
+   return flags;
+}
+
 static void
 begin_subpass(struct vk_command_buffer *cmd_buffer,
               const VkSubpassBeginInfo *begin_info)
@@ -1837,6 +1855,10 @@ begin_subpass(struct vk_command_buffer *cmd_buffer,
                color_attachment_initial_layouts,
                subpass->color_count);
 
+   VkRenderingAttachmentFlagsInfoKHR att_flags_info = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_FLAGS_INFO_KHR,
+   };
+
    for (uint32_t i = 0; i < subpass->color_count; i++) {
       const struct vk_subpass_attachment *sp_att =
          &subpass->color_attachments[i];
@@ -1858,9 +1880,12 @@ begin_subpass(struct vk_command_buffer *cmd_buffer,
 
       *color_attachment = (VkRenderingAttachmentInfo) {
          .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .pNext = &att_flags_info,
          .imageView = vk_image_view_to_handle(att_state->image_view),
          .imageLayout = sp_att->layout,
       };
+
+      att_flags_info.flags = get_rendering_attachment_flags(sp_att);
 
       if (!(subpass->view_mask & att_state->views_loaded)) {
          /* None of these views have been used before */
@@ -1933,6 +1958,8 @@ begin_subpass(struct vk_command_buffer *cmd_buffer,
          color_attachment->resolveImageView =
             vk_image_view_to_handle(res_att_state->image_view);
          color_attachment->resolveImageLayout = sp_att->resolve->layout;
+
+         att_flags_info.flags = get_rendering_attachment_flags(sp_att->resolve);
       } else if (subpass->mrtss.multisampledRenderToSingleSampledEnable &&
                  rp_att->samples == VK_SAMPLE_COUNT_1_BIT) {
          if (vk_format_is_int(att_state->image_view->format))
