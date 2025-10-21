@@ -2859,7 +2859,7 @@ radv_vcn_encode_video(struct radv_cmd_buffer *cmd_buffer, const VkVideoEncodeInf
 
    *enc->p_task_size = enc->total_task_size;
 
-   if (pdev->enc_hw_ver >= RADV_VIDEO_ENC_HW_2) {
+   if (pdev->enc_hw_ver >= RADV_VIDEO_ENC_HW_2 && radv_video_write_memory_supported(pdev)) {
       radv_vcn_sq_tail(cs, &cmd_buffer->video.sq);
       radv_vcn_write_memory(cmd_buffer, feedback_query_va + RADV_ENC_FEEDBACK_STATUS_IDX * sizeof(uint32_t), 1);
    }
