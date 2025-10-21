@@ -47,7 +47,7 @@ radv_create_event(struct radv_device *device, const VkEventCreateInfo *pCreateIn
       bo_domain = RADEON_DOMAIN_VRAM;
       bo_flags = RADEON_FLAG_NO_CPU_ACCESS;
    } else {
-      bo_domain = RADEON_DOMAIN_GTT;
+      bo_domain = RADEON_DOMAIN_VRAM;
       bo_flags = RADEON_FLAG_CPU_ACCESS;
    }
 

@@ -1933,6 +1933,8 @@ radv_create_query_pool(struct radv_device *device, const VkQueryPoolCreateInfo *
       pdev->info.gfx_level >= GFX11 && (pool->vk.query_type == VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT ||
                                         pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT);
 
+   enum radeon_bo_domain domain = RADEON_DOMAIN_GTT;
+
    switch (pCreateInfo->queryType) {
    case VK_QUERY_TYPE_OCCLUSION:
       pool->stride = 16 * pdev->info.max_render_backends;
@@ -1986,6 +1988,7 @@ radv_create_query_pool(struct radv_device *device, const VkQueryPoolCreateInfo *
       break;
    case VK_QUERY_TYPE_VIDEO_ENCODE_FEEDBACK_KHR:
       pool->stride = 48;
+      domain = RADEON_DOMAIN_VRAM;
       break;
    default:
       UNREACHABLE("creating unhandled query type");
@@ -1997,7 +2000,7 @@ radv_create_query_pool(struct radv_device *device, const VkQueryPoolCreateInfo *
        (pCreateInfo->queryType == VK_QUERY_TYPE_MESH_PRIMITIVES_GENERATED_EXT && pdev->info.gfx_level >= GFX11))
       pool->size += 4 * pCreateInfo->queryCount;
 
-   result = radv_bo_create(device, &pool->vk.base, pool->size, 64, RADEON_DOMAIN_GTT,
+   result = radv_bo_create(device, &pool->vk.base, pool->size, 64, domain,
                            RADEON_FLAG_NO_INTERPROCESS_SHARING, RADV_BO_PRIORITY_QUERY_POOL, 0, false, &pool->bo);
    if (result != VK_SUCCESS) {
       radv_destroy_query_pool(device, pAllocator, pool);
