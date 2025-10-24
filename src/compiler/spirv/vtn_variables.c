@@ -92,6 +92,11 @@ access_align_cb(struct vtn_builder *b, struct vtn_value *val, int member,
       aa->alignment = dec->operands[0];
       break;
 
+   case SpvDecorationAliased:
+   case SpvDecorationAliasedPointer:
+      aa->access &= ~ACCESS_RESTRICT;
+      break;
+
    case SpvDecorationNonUniformEXT:
       aa->access |= ACCESS_NON_UNIFORM;
       break;
@@ -105,7 +110,8 @@ static struct vtn_pointer*
 vtn_decorate_pointer(struct vtn_builder *b, struct vtn_value *val,
                      struct vtn_pointer *ptr)
 {
-   struct access_align aa = { 0, };
+   enum gl_access_qualifier access = b->mem_model == SpvMemoryModelOpenCL ? 0 : ACCESS_RESTRICT;
+   struct access_align aa = { access, };
    vtn_foreach_decoration(b, val, access_align_cb, &aa);
 
    ptr = vtn_align_pointer(b, ptr, aa.alignment);

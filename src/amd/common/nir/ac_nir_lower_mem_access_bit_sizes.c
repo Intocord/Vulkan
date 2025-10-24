@@ -62,7 +62,7 @@ set_smem_access_flags(nir_builder *b, nir_intrinsic_instr *intrin, void *cb_data
    /* Check if this instruction can use SMEM. */
    const enum gl_access_qualifier access = nir_intrinsic_access(intrin);
    bool glc = access & (ACCESS_VOLATILE | ACCESS_COHERENT);
-   bool reorder = nir_intrinsic_can_reorder(intrin) || ((access & ACCESS_NON_WRITEABLE) && !(access & ACCESS_VOLATILE));
+   bool reorder = nir_intrinsic_can_reorder(intrin) || ((access & (ACCESS_NON_WRITEABLE | ACCESS_RESTRICT)) && !(access & ACCESS_VOLATILE));
    if (!reorder || (glc && cb_data->gfx_level < GFX8))
       return false;
 
