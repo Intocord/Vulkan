@@ -112,16 +112,21 @@ d3d12_video_encoder_flush(struct pipe_video_codec *codec)
       return;
    }
 
-   // Flush any work batched (ie. shaders blit on input texture, etc or bitstream headers buffer_subdata batched upload)
-   // and Wait the m_spEncodeCommandQueue for GPU upload completion
-   // before recording EncodeFrame below.
-   struct pipe_fence_handle *completion_fence = NULL;
-   debug_printf("[d3d12_video_encoder] d3d12_video_encoder_flush - Flushing pD3D12Enc->base.context and GPU sync between Video/Context queues before flushing Video Encode Queue.\n");
-   pD3D12Enc->base.context->flush(pD3D12Enc->base.context, &completion_fence, PIPE_FLUSH_ASYNC | PIPE_FLUSH_HINT_FINISH);
-   assert(completion_fence);
-   struct d3d12_fence *casted_completion_fence = d3d12_fence(completion_fence);
-   pD3D12Enc->m_spEncodeCommandQueue->Wait(casted_completion_fence->cmdqueue_fence, casted_completion_fence->value);
-   pD3D12Enc->m_pD3D12Screen->base.fence_reference(&pD3D12Enc->m_pD3D12Screen->base, &completion_fence, NULL);
+   // Wait for the Encode on context completion fence for this frame to ensure all context operations prior to encoding are completed
+   struct d3d12_fence *casted_context_completion_fence = d3d12_fence(pD3D12Enc->m_inflightResourcesPool[current_pool_idx].context_completion_fence);
+   pD3D12Enc->m_spEncodeCommandQueue->Wait(casted_context_completion_fence->cmdqueue_fence, casted_context_completion_fence->value);
+   pD3D12Enc->m_pD3D12Screen->base.fence_reference(&pD3D12Enc->m_pD3D12Screen->base, &pD3D12Enc->m_inflightResourcesPool[current_pool_idx].context_completion_fence, NULL);
+
+   // Wait for the Encode on context completion fence for this frame to ensure all context operations prior to encoding are completed
+   struct d3d12_fence *casted_headers_upload_completion_fence = d3d12_fence(pD3D12Enc->m_inflightResourcesPool[current_pool_idx].headers_upload_completion_fence);
+   if (casted_headers_upload_completion_fence)
+   {
+      pD3D12Enc->m_spEncodeCommandQueue->Wait(casted_headers_upload_completion_fence->cmdqueue_fence, casted_headers_upload_completion_fence->value);
+      pD3D12Enc->m_pD3D12Screen->base.fence_reference(&pD3D12Enc->m_pD3D12Screen->base, &pD3D12Enc->m_inflightResourcesPool[current_pool_idx].headers_upload_completion_fence, NULL);
+   }
+
+   // Wait on residency fence for this frame to ensure all resources used in encoding are resident
+   pD3D12Enc->m_spEncodeCommandQueue->Wait(pD3D12Enc->m_spResidencyFence.Get(), pD3D12Enc->m_ResidencyFenceValue);
 
    struct d3d12_fence *input_surface_fence = pD3D12Enc->m_inflightResourcesPool[current_pool_idx].m_InputSurfaceFence;
    if (input_surface_fence)
@@ -2378,6 +2383,14 @@ d3d12_video_encoder_create_command_objects(struct d3d12_video_encoder *pD3D12Enc
       return false;
    }
 
+   hr = pD3D12Enc->m_pD3D12Screen->dev->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&pD3D12Enc->m_spResidencyFence));
+   if (FAILED(hr)) {
+      debug_printf(
+         "[d3d12_video_encoder] d3d12_video_encoder_create_command_objects - Call to CreateFence failed with HR %x\n",
+         (unsigned)hr);
+      return false;
+   }
+
    hr = pD3D12Enc->m_pD3D12Screen->dev->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&pD3D12Enc->m_spLastSliceFence));
    if (FAILED(hr)) {
       debug_printf(
@@ -3263,6 +3276,15 @@ d3d12_video_encoder_encode_bitstream_impl(struct pipe_video_codec *codec,
    assert(pD3D12Enc->m_spEncodeCommandQueue);
    assert(pD3D12Enc->m_pD3D12Screen);
 
+   // Early flush the context for any operations that may be pending on input/output resources to the encoder
+   // but do not block on completion until encoder flush
+   debug_printf("[d3d12_video_encoder] d3d12_video_encoder_encode_bitstream_impl - Flushing pD3D12Enc->base.context.\n");
+   pD3D12Enc->base.context->flush(
+      pD3D12Enc->base.context,
+      &pD3D12Enc->m_inflightResourcesPool[d3d12_video_encoder_pool_current_index(pD3D12Enc)].context_completion_fence,
+      PIPE_FLUSH_ASYNC | PIPE_FLUSH_HINT_FINISH);
+   assert(pD3D12Enc->m_inflightResourcesPool[d3d12_video_encoder_pool_current_index(pD3D12Enc)].context_completion_fence);
+
    // Clear reusable barrier vectors
    pD3D12Enc->m_rgCurrentFrameStateTransitions.clear();
    pD3D12Enc->m_rgReferenceTransitions.clear();
@@ -3293,12 +3315,10 @@ d3d12_video_encoder_encode_bitstream_impl(struct pipe_video_codec *codec,
    }
 
    // Make permanently resident for video use - batch promote all slice buffers
-   if (num_slice_objects > 0) {
-      d3d12_promote_to_permanent_residency(pD3D12Enc->m_pD3D12Screen, pD3D12Enc->m_pOutputBitstreamBuffers.data(), num_slice_objects);
-   }
+   d3d12_promote_to_permanent_residency(pD3D12Enc->m_pD3D12Screen, pD3D12Enc->m_pOutputBitstreamBuffers.data(), num_slice_objects, pD3D12Enc->m_spResidencyFence.Get(), &pD3D12Enc->m_ResidencyFenceValue);
 
    // Make permanently resident for video use
-   d3d12_promote_to_permanent_residency(pD3D12Enc->m_pD3D12Screen, pInputVideoBuffer->texture);
+   d3d12_promote_to_permanent_residency(pD3D12Enc->m_pD3D12Screen, &pInputVideoBuffer->texture, 1, pD3D12Enc->m_spResidencyFence.Get(), &pD3D12Enc->m_ResidencyFenceValue);
 
    size_t current_metadata_slot = d3d12_video_encoder_metadata_current_index(pD3D12Enc);
 
@@ -3314,40 +3334,6 @@ d3d12_video_encoder_encode_bitstream_impl(struct pipe_video_codec *codec,
    ///
    /// Record Encode operation
    ///
-
-   ///
-   /// pInputVideoBuffer and pOutputBitstreamBuffers are passed externally
-   /// and could be tracked by pipe_context and have pending ops. Flush any work on them and transition to
-   /// D3D12_RESOURCE_STATE_COMMON before issuing work in Video command queue below. After the video work is done in the
-   /// GPU, transition back to D3D12_RESOURCE_STATE_COMMON
-   ///
-   /// Note that unlike the D3D12TranslationLayer codebase, the state tracker here doesn't (yet) have any kind of
-   /// multi-queue support, so it wouldn't implicitly synchronize when trying to transition between a graphics op and a
-   /// video op.
-   ///
-
-   d3d12_transition_resource_state(
-      d3d12_context(pD3D12Enc->base.context),
-      pInputVideoBuffer->texture,
-      D3D12_RESOURCE_STATE_COMMON,
-      D3D12_TRANSITION_FLAG_INVALIDATE_BINDINGS);
-
-   for (uint32_t slice_idx = 0; slice_idx < num_slice_objects;slice_idx++) {
-      d3d12_transition_resource_state(d3d12_context(pD3D12Enc->base.context),
-                                   pD3D12Enc->m_pOutputBitstreamBuffers[slice_idx],
-                                   D3D12_RESOURCE_STATE_COMMON,
-                                   D3D12_TRANSITION_FLAG_INVALIDATE_BINDINGS);
-   }
-
-   d3d12_apply_resource_states(d3d12_context(pD3D12Enc->base.context), false);
-
-   d3d12_resource_wait_idle(d3d12_context(pD3D12Enc->base.context),
-                            pInputVideoBuffer->texture,
-                            false /*wantToWrite*/);
-
-   for (uint32_t slice_idx = 0; slice_idx < num_slice_objects;slice_idx++) {
-      d3d12_resource_wait_idle(d3d12_context(pD3D12Enc->base.context), pD3D12Enc->m_pOutputBitstreamBuffers[slice_idx], true /*wantToWrite*/);
-   }
 
    ///
    /// Process pre-encode bitstream headers
@@ -3395,7 +3381,9 @@ d3d12_video_encoder_encode_bitstream_impl(struct pipe_video_codec *codec,
          // Upload the CPU buffers with the bitstream headers to the compressed bitstream resource in the interval
          // [0..pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].preEncodeGeneratedHeadersByteSize)
          // Note: The buffer_subdata is queued in pD3D12Enc->base.context but doesn't execute immediately
-         // Will flush and sync this batch in d3d12_video_encoder_flush with the rest of the Video Encode Queue GPU work
+         // But we early flush the context below to ensure the data upload starts as soon as possible in parallel
+         // to this function. Then in d3d12_video_encoder_flush we Wait() GPU Wait the encoder execution
+         // behind it
 
          pD3D12Enc->base.context->buffer_subdata(
             pD3D12Enc->base.context,         // context
@@ -3404,6 +3392,13 @@ d3d12_video_encoder_encode_bitstream_impl(struct pipe_video_codec *codec,
             0,                               // offset
             static_cast<unsigned int>(pD3D12Enc->m_BitstreamHeadersBuffer.size()),
             pD3D12Enc->m_BitstreamHeadersBuffer.data());
+
+            debug_printf("[d3d12_video_encoder] d3d12_video_encoder_encode_bitstream_impl - Flushing pD3D12Enc->m_BitstreamHeadersBuffer data upload.\n");
+            pD3D12Enc->base.context->flush(
+               pD3D12Enc->base.context,
+               &pD3D12Enc->m_inflightResourcesPool[d3d12_video_encoder_pool_current_index(pD3D12Enc)].headers_upload_completion_fence,
+               PIPE_FLUSH_ASYNC | PIPE_FLUSH_HINT_FINISH);
+            assert(pD3D12Enc->m_inflightResourcesPool[d3d12_video_encoder_pool_current_index(pD3D12Enc)].headers_upload_completion_fence);
       }
    }
    else
@@ -3454,6 +3449,9 @@ d3d12_video_encoder_encode_bitstream_impl(struct pipe_video_codec *codec,
    d3d12_fence_reference((struct d3d12_fence **)last_slice_completion_fence, pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].m_LastSliceFence.get());
 
    pD3D12Enc->m_rgCurrentFrameStateTransitions = {
+      // We take advantage of the promotion/decay rules for buffers like the output bitstream buffers
+      // but for clarity we still specify the transitions of buffers (e.g metadata opaque) used between
+      // ResolveInputData and EncodeFrame or EncodeFrame and ResolveOutputMetadata as read/write dependencies
       CD3DX12_RESOURCE_BARRIER::Transition(pInputVideoD3D12Res,
                                            D3D12_RESOURCE_STATE_COMMON,
                                            D3D12_RESOURCE_STATE_VIDEO_ENCODE_READ),
@@ -3461,13 +3459,6 @@ d3d12_video_encoder_encode_bitstream_impl(struct pipe_video_codec *codec,
                                            D3D12_RESOURCE_STATE_COMMON,
                                            D3D12_RESOURCE_STATE_VIDEO_ENCODE_WRITE)
    };
-
-   for (uint32_t slice_idx = 0; slice_idx < num_slice_objects;slice_idx++) {
-      if ((slice_idx == 0) || pD3D12Enc->supports_sliced_fences.bits.multiple_buffers_required)
-         pD3D12Enc->m_rgCurrentFrameStateTransitions.push_back(CD3DX12_RESOURCE_BARRIER::Transition(pD3D12Enc->m_pOutputBufferD3D12Resources[slice_idx],
-                                                                                       D3D12_RESOURCE_STATE_COMMON,
-                                                                                       D3D12_RESOURCE_STATE_VIDEO_ENCODE_WRITE));
-   }
 
    pD3D12Enc->m_spEncodeCommandList->ResourceBarrier(static_cast<UINT>(pD3D12Enc->m_rgCurrentFrameStateTransitions.size()),
                                                      pD3D12Enc->m_rgCurrentFrameStateTransitions.data());
@@ -3801,48 +3792,32 @@ d3d12_video_encoder_encode_bitstream_impl(struct pipe_video_codec *codec,
       D3D12_VIDEO_ENCODER_OPTIONAL_METADATA_ENABLE_FLAGS optionalMetadataFlags = D3D12_VIDEO_ENCODER_OPTIONAL_METADATA_ENABLE_FLAG_NONE;
       if (pD3D12Enc->m_currentEncodeConfig.m_GPUQPStatsResource) {
          optionalMetadataFlags |= D3D12_VIDEO_ENCODER_OPTIONAL_METADATA_ENABLE_FLAG_QP_MAP;
-         d3d12_promote_to_permanent_residency(pD3D12Enc->m_pD3D12Screen, pD3D12Enc->m_currentEncodeConfig.m_GPUQPStatsResource);
-         d3d12_transition_resource_state(d3d12_context(pD3D12Enc->base.context),
-                                       pD3D12Enc->m_currentEncodeConfig.m_GPUQPStatsResource,
-                                       D3D12_RESOURCE_STATE_COMMON,
-                                       D3D12_TRANSITION_FLAG_INVALIDATE_BINDINGS);
-         d3d12_resource_wait_idle(d3d12_context(pD3D12Enc->base.context), pD3D12Enc->m_currentEncodeConfig.m_GPUQPStatsResource, true /*wantToWrite*/);
+         d3d12_promote_to_permanent_residency(pD3D12Enc->m_pD3D12Screen, &pD3D12Enc->m_currentEncodeConfig.m_GPUQPStatsResource,
+                                              1, pD3D12Enc->m_spResidencyFence.Get(), &pD3D12Enc->m_ResidencyFenceValue);
          d12_gpu_stats_qp_map = d3d12_resource_resource(pD3D12Enc->m_currentEncodeConfig.m_GPUQPStatsResource);
       }
 
       ID3D12Resource* d12_gpu_stats_satd_map = NULL;
       if (pD3D12Enc->m_currentEncodeConfig.m_GPUSATDStatsResource) {
          optionalMetadataFlags |= D3D12_VIDEO_ENCODER_OPTIONAL_METADATA_ENABLE_FLAG_SATD_MAP;
-         d3d12_promote_to_permanent_residency(pD3D12Enc->m_pD3D12Screen, pD3D12Enc->m_currentEncodeConfig.m_GPUSATDStatsResource);
-         d3d12_transition_resource_state(d3d12_context(pD3D12Enc->base.context),
-                                       pD3D12Enc->m_currentEncodeConfig.m_GPUSATDStatsResource,
-                                       D3D12_RESOURCE_STATE_COMMON,
-                                       D3D12_TRANSITION_FLAG_INVALIDATE_BINDINGS);
-         d3d12_resource_wait_idle(d3d12_context(pD3D12Enc->base.context), pD3D12Enc->m_currentEncodeConfig.m_GPUSATDStatsResource, true /*wantToWrite*/);
+         d3d12_promote_to_permanent_residency(pD3D12Enc->m_pD3D12Screen, &pD3D12Enc->m_currentEncodeConfig.m_GPUSATDStatsResource,
+                                              1, pD3D12Enc->m_spResidencyFence.Get(), &pD3D12Enc->m_ResidencyFenceValue);
          d12_gpu_stats_satd_map = d3d12_resource_resource(pD3D12Enc->m_currentEncodeConfig.m_GPUSATDStatsResource);
       }
 
       ID3D12Resource* d12_gpu_stats_rc_bitallocation_map = NULL;
       if (pD3D12Enc->m_currentEncodeConfig.m_GPURCBitAllocationStatsResource) {
          optionalMetadataFlags |= D3D12_VIDEO_ENCODER_OPTIONAL_METADATA_ENABLE_FLAG_RC_BIT_ALLOCATION_MAP;
-         d3d12_promote_to_permanent_residency(pD3D12Enc->m_pD3D12Screen, pD3D12Enc->m_currentEncodeConfig.m_GPURCBitAllocationStatsResource);
-         d3d12_transition_resource_state(d3d12_context(pD3D12Enc->base.context),
-                                       pD3D12Enc->m_currentEncodeConfig.m_GPURCBitAllocationStatsResource,
-                                       D3D12_RESOURCE_STATE_COMMON,
-                                       D3D12_TRANSITION_FLAG_INVALIDATE_BINDINGS);
-         d3d12_resource_wait_idle(d3d12_context(pD3D12Enc->base.context), pD3D12Enc->m_currentEncodeConfig.m_GPURCBitAllocationStatsResource, true /*wantToWrite*/);
+         d3d12_promote_to_permanent_residency(pD3D12Enc->m_pD3D12Screen, &pD3D12Enc->m_currentEncodeConfig.m_GPURCBitAllocationStatsResource,
+                                              1, pD3D12Enc->m_spResidencyFence.Get(), &pD3D12Enc->m_ResidencyFenceValue);
          d12_gpu_stats_rc_bitallocation_map = d3d12_resource_resource(pD3D12Enc->m_currentEncodeConfig.m_GPURCBitAllocationStatsResource);
       }
 
       ID3D12Resource* d12_gpu_stats_psnr = NULL;
       if (pD3D12Enc->m_currentEncodeConfig.m_GPUPSNRAllocationStatsResource) {
          optionalMetadataFlags |= D3D12_VIDEO_ENCODER_OPTIONAL_METADATA_ENABLE_FLAG_FRAME_PSNR;
-         d3d12_promote_to_permanent_residency(pD3D12Enc->m_pD3D12Screen, pD3D12Enc->m_currentEncodeConfig.m_GPUPSNRAllocationStatsResource);
-         d3d12_transition_resource_state(d3d12_context(pD3D12Enc->base.context),
-                                       pD3D12Enc->m_currentEncodeConfig.m_GPUPSNRAllocationStatsResource,
-                                       D3D12_RESOURCE_STATE_COMMON,
-                                       D3D12_TRANSITION_FLAG_INVALIDATE_BINDINGS);
-         d3d12_resource_wait_idle(d3d12_context(pD3D12Enc->base.context), pD3D12Enc->m_currentEncodeConfig.m_GPUPSNRAllocationStatsResource, true /*wantToWrite*/);
+         d3d12_promote_to_permanent_residency(pD3D12Enc->m_pD3D12Screen, &pD3D12Enc->m_currentEncodeConfig.m_GPUPSNRAllocationStatsResource,
+                                              1, pD3D12Enc->m_spResidencyFence.Get(), &pD3D12Enc->m_ResidencyFenceValue);
          d12_gpu_stats_psnr = d3d12_resource_resource(pD3D12Enc->m_currentEncodeConfig.m_GPUPSNRAllocationStatsResource);
       }
 
@@ -4154,13 +4129,6 @@ d3d12_video_encoder_encode_bitstream_impl(struct pipe_video_codec *codec,
 
       };
 
-      for (uint32_t slice_idx = 0; slice_idx < num_slice_objects;slice_idx++) {
-         if ((slice_idx == 0) || pD3D12Enc->supports_sliced_fences.bits.multiple_buffers_required)
-            pD3D12Enc->m_rgResolveMetadataStateTransitions.push_back(CD3DX12_RESOURCE_BARRIER::Transition(pD3D12Enc->m_pOutputBufferD3D12Resources[slice_idx],
-                                                      D3D12_RESOURCE_STATE_VIDEO_ENCODE_WRITE,
-                                                      D3D12_RESOURCE_STATE_COMMON));
-      }
-
       pD3D12Enc->m_spResolveCommandList4->ResourceBarrier(static_cast<uint32_t>(pD3D12Enc->m_rgResolveMetadataStateTransitions.size()),
                                                       pD3D12Enc->m_rgResolveMetadataStateTransitions.data());
 
@@ -4331,9 +4299,6 @@ d3d12_video_encoder_encode_bitstream_impl(struct pipe_video_codec *codec,
                                              D3D12_RESOURCE_STATE_VIDEO_ENCODE_READ),
          CD3DX12_RESOURCE_BARRIER::Transition(pInputVideoD3D12Res,
                                              D3D12_RESOURCE_STATE_VIDEO_ENCODE_READ,
-                                             D3D12_RESOURCE_STATE_COMMON),
-         CD3DX12_RESOURCE_BARRIER::Transition(pD3D12Enc->m_pOutputBufferD3D12Resources[0],
-                                             D3D12_RESOURCE_STATE_VIDEO_ENCODE_WRITE,
                                              D3D12_RESOURCE_STATE_COMMON),
       };
 
